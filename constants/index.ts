@@ -373,3 +373,6 @@ export const MAX_TXS_PER_ADDRESS = 250000
 
 // Will look for this many days before to check if there are gaps in prices
 export const N_DAYS_LOOK_FOR_PRICE_GAPS = 30
+
+// Interval for verifying unconfirmed transactions (30 minutes)
+export const UNCONFIRMED_TX_CHECK_INTERVAL = 30 * 60 * 1000
