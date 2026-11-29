@@ -1,8 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react'
-import supertokensNode from 'supertokens-node'
-import * as SuperTokensConfig from '../../config/backendConfig'
-import Session from 'supertokens-node/recipe/session'
-import { GetServerSideProps } from 'next'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import useSWR from 'swr'
 import TableContainerGetter from '../../components/TableContainer/TableContainerGetter'
 import { ButtonDisplayData } from 'redis/types'
 import Image from 'next/image'
@@ -10,11 +7,14 @@ import Link from 'next/link'
 import XECIcon from 'assets/xec-logo.png'
 import BCHIcon from 'assets/bch-logo.png'
 import EyeIcon from 'assets/eye-icon.png'
-import { formatQuoteValue, compareNumericString, removeUnserializableFields, removeDateFields } from 'utils/index'
+import { formatQuoteValue, compareNumericString } from 'utils/index'
 import { XEC_NETWORK_ID, BCH_TX_EXPLORER_URL, XEC_TX_EXPLORER_URL, NETWORK_TICKERS_FROM_ID, DECIMALS, HUMAN_READABLE_DATE_FORMAT } from 'constants/index'
 import moment from 'moment-timezone'
 import TopBar from 'components/TopBar'
-import { fetchUserWithSupertokens, UserWithSupertokens } from 'services/userService'
+import { UserWithSupertokens } from 'services/userService'
+import { PaybuttonWithAddresses } from 'services/paybuttonService'
+import { API_KEYS, fetcher } from 'utils/fetcher'
+import { useUser } from 'utils/useUser'
 import { Organization, UserProfile } from '@prisma/client'
 import Button from 'components/Button'
 import style from './payments.module.css'
@@ -24,61 +24,54 @@ import Pencil from 'assets/pencil.png'
 import FileText from 'assets/file-text.png'
 import InvoiceModal from 'components/Transaction/InvoiceModal'
 import { TransactionWithAddressAndPricesAndInvoices } from 'services/transactionService'
-import { fetchOrganizationForUser } from 'services/organizationService'
 import { InvoiceWithTransaction } from 'services/invoiceService'
 import Loading from 'components/Loading'
 
-export const getServerSideProps: GetServerSideProps = async (context) => {
-  // this runs on the backend, so we must call init on supertokens-node SDK
-  supertokensNode.init(SuperTokensConfig.backendConfig())
-  let session
-  try {
-    session = await Session.getSession(context.req, context.res)
-  } catch (err: any) {
-    if (err.type === Session.Error.TRY_REFRESH_TOKEN) {
-      return { props: { fromSupertokens: 'needs-refresh' } }
-    } else if (err.type === Session.Error.UNAUTHORISED) {
-      return { props: {} }
-    } else {
-      throw err
-    }
-  }
-
-  if (session === undefined) return
-  const userId = session.getUserId()
-  const user = await fetchUserWithSupertokens(userId)
-  const organization = await fetchOrganizationForUser(userId)
-
-  removeUnserializableFields(user.userProfile)
-  let serializableOrg = null
-  if (organization !== null) {
-    serializableOrg = removeDateFields(organization)
-  }
-  return {
-    props: {
-      user,
-      userId,
-      organization: serializableOrg
-    }
-  }
-}
-
 interface PaybuttonsProps {
   user: UserWithSupertokens
-  userId: string
-  organization: Organization
 }
 
-export default function Payments ({ user, userId, organization }: PaybuttonsProps): React.ReactElement {
+export default function PaymentsPage (): React.ReactElement {
+  const user = useUser()
+  if (user === undefined) {
+    return (
+      <>
+        <TopBar title="Payments" />
+        <Loading />
+      </>
+    )
+  }
+  return <Payments user={user} />
+}
+
+function Payments ({ user }: PaybuttonsProps): React.ReactElement {
+  const userId = user.userProfile.id
+  const { data: organizationData } = useSWR<{ organization: Organization | null }>(API_KEYS.organization)
+  const organization = organizationData?.organization
   const timezone = user?.userProfile.preferredTimezone === '' ? moment.tz.guess() : user?.userProfile?.preferredTimezone
   const [selectedCurrencyCSV, setSelectedCurrencyCSV] = useState<string>('')
-  const [paybuttonNetworks, setPaybuttonNetworks] = useState<Set<number>>(new Set())
-  const [transactionYears, setTransactionYears] = useState<number[]>([])
   const [selectedTransactionYears, setSelectedTransactionYears] = useState<number[]>([])
 
   const [loading, setLoading] = useState(false)
-  const [pageLoading, setPageLoading] = useState(true)
-  const [buttons, setButtons] = useState<any[]>([])
+  // Cached between visits, so only the first one waits for them.
+  const { data: buttons } = useSWR<PaybuttonWithAddresses[]>(API_KEYS.paybuttons)
+  const { data: transactionYears } = useSWR<number[]>(
+    '/api/transaction/years',
+    async (url: string) => {
+      try {
+        return (await fetcher<{ years: number[] }>(url)).years
+      } catch (err) {
+        console.error('Failed to fetch transaction years:', err)
+        return []
+      }
+    }
+  )
+  const pageLoading = buttons === undefined || transactionYears === undefined
+  const paybuttonNetworks = useMemo(() => {
+    const networkIds: Set<number> = new Set()
+    buttons?.forEach(p => p.addresses.forEach(c => networkIds.add(c.address.networkId)))
+    return networkIds
+  }, [buttons])
   const [selectedButtonIds, setSelectedButtonIds] = useState<any[]>([])
   const [showFilters, setShowFilters] = useState<boolean>(false)
   const [tableLoading, setTableLoading] = useState<boolean>(true)
@@ -143,49 +136,15 @@ export default function Payments ({ user, userId, organization }: PaybuttonsProp
     setInvoiceMode('view')
     setIsModalOpen(true)
   }
+  const isFirstRender = useRef(true)
   useEffect(() => {
+    // The table loads its first page itself; only refresh it when a filter changes.
+    if (isFirstRender.current) {
+      isFirstRender.current = false
+      return
+    }
     setRefreshCount(prev => prev + 1)
   }, [selectedButtonIds, selectedTransactionYears, endDate])
-
-  const fetchPaybuttons = async (): Promise<any> => {
-    const res = await fetch(`/api/paybuttons?userId=${user?.userProfile.id}`, {
-      method: 'GET'
-    })
-    if (res.status === 200) {
-      return await res.json()
-    }
-  }
-
-  const fetchTransactionYears = async (): Promise<any> => {
-    const res = await fetch('/api/transaction/years', {
-      method: 'GET'
-    })
-    if (res.status === 200) {
-      const data = await res.json()
-      return data.years
-    } else {
-      console.error('Failed to fetch transaction years:', res.statusText)
-      return []
-    }
-  }
-  const getDataAndSetUpCurrencyCSV = async (): Promise<void> => {
-    const paybuttons = await fetchPaybuttons()
-    const years = await fetchTransactionYears()
-    const networkIds: Set<number> = new Set()
-    setButtons(paybuttons)
-
-    paybuttons.forEach((p: { addresses: any[] }) => {
-      return p.addresses.forEach((c: { address: { networkId: number } }) => networkIds.add(c.address.networkId))
-    })
-
-    setPaybuttonNetworks(networkIds)
-    setTransactionYears(years)
-    setPageLoading(false)
-  }
-
-  useEffect(() => {
-    void getDataAndSetUpCurrencyCSV()
-  }, [])
 
   const loadData = async (
     page: number,
@@ -439,7 +398,7 @@ export default function Payments ({ user, userId, organization }: PaybuttonsProp
         throw new Error('Failed to download CSV')
       }
 
-      const selectedButtonNames = buttons
+      const selectedButtonNames = (buttons ?? [])
         .filter(btn => selectedButtonIds.includes(btn.id))
         .map(btn => btn.name.replace(/\s+/g, '-'))
         .join('_')

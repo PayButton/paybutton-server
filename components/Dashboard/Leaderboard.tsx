@@ -1,5 +1,6 @@
 import TableContainer from 'components/TableContainer/TableContainer'
 import { useMemo } from 'react'
+import Link from 'next/link'
 import { PaymentDataByButton } from 'redis/types'
 import style from '../Transaction/transaction.module.css'
 import moment from 'moment'
@@ -23,7 +24,7 @@ export default ({ buttons, totalString, currencyId }: IProps): JSX.Element => {
         accessor: 'displayData',
         Cell: (cellProps) => {
           return <div >
-            <a href={`/button/${cellProps.cell.value.id as string}`}>{cellProps.cell.value.name}</a>
+            <Link href={`/button/${cellProps.cell.value.id as string}`}>{cellProps.cell.value.name}</Link>
             </div>
         }
       },

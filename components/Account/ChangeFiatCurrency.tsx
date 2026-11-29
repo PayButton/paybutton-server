@@ -1,4 +1,5 @@
 import React, { ReactElement, useState } from 'react'
+import { updateCachedUserProfile } from 'utils/useUser'
 import style from './account.module.css'
 import { SUPPORTED_QUOTES, SUPPORTED_QUOTES_FROM_ID, SupportedQuotesType, QUOTE_IDS } from 'constants/index'
 
@@ -25,6 +26,7 @@ export default function ChangeFiatCurrency ({ preferredCurrencyId }: IProps): Re
         body: JSON.stringify({ currencyId })
       })
       if (res.status === 200) {
+        updateCachedUserProfile({ preferredCurrencyId: currencyId })
         setError('')
         setSuccess('Updated currency successfully.')
       }

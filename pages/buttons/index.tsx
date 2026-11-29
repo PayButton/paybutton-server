@@ -1,98 +1,21 @@
-import React from 'react'
+import React, { useState } from 'react'
+import useSWR from 'swr'
 import { PaybuttonList, PaybuttonForm } from 'components/Paybutton'
 import { PaybuttonWithAddresses } from 'services/paybuttonService'
-import { WalletWithAddressesWithPaybuttons } from 'services/walletService'
+import { WalletWithPaymentInfo } from 'services/walletService'
 import { PaybuttonPOSTParameters } from 'utils/validators'
-import supertokensNode from 'supertokens-node'
-import * as SuperTokensConfig from '../../config/backendConfig'
-import Session from 'supertokens-node/recipe/session'
-import { GetServerSideProps } from 'next'
 import TopBar from 'components/TopBar'
-import { fetchUserWithSupertokens, UserWithSupertokens } from 'services/userService'
-import { removeUnserializableFields } from 'utils/index'
 import Loading from 'components/Loading'
+import { API_KEYS } from 'utils/fetcher'
+import { useUser } from 'utils/useUser'
 
-export const getServerSideProps: GetServerSideProps = async (context) => {
-  // this runs on the backend, so we must call init on supertokens-node SDK
-  supertokensNode.init(SuperTokensConfig.backendConfig())
-  let session
-  try {
-    session = await Session.getSession(context.req, context.res)
-  } catch (err: any) {
-    if (err.type === Session.Error.TRY_REFRESH_TOKEN) {
-      return { props: { fromSupertokens: 'needs-refresh' } }
-    } else if (err.type === Session.Error.UNAUTHORISED) {
-      return { props: {} }
-    } else {
-      throw err
-    }
-  }
+export default function Buttons (): React.ReactElement {
+  const user = useUser()
+  const { data: paybuttons, mutate: mutatePaybuttons } = useSWR<PaybuttonWithAddresses[]>(API_KEYS.paybuttons)
+  const { data: walletsWithPaymentInfo, mutate: mutateWallets } = useSWR<WalletWithPaymentInfo[]>(API_KEYS.wallets)
+  const [error, setError] = useState('')
 
-  if (session === undefined) return
-  const userId = session.getUserId()
-  const user = await fetchUserWithSupertokens(userId)
-  removeUnserializableFields(user.userProfile)
-
-  return {
-    props: {
-      user
-    }
-  }
-}
-
-interface PaybuttonsProps {
-  // Absent when getServerSideProps found no valid session.
-  user?: UserWithSupertokens
-}
-
-interface PaybuttonsState {
-  paybuttons: PaybuttonWithAddresses[]
-  wallets: WalletWithAddressesWithPaybuttons[]
-  error: String
-  loading: boolean
-}
-
-export default class Buttons extends React.Component<PaybuttonsProps, PaybuttonsState> {
-  constructor (props: PaybuttonsProps) {
-    super(props)
-    this.props = props
-    this.state = { paybuttons: [], wallets: [], error: '', loading: true }
-  }
-
-  async componentDidMount (): Promise<void> {
-    if (this.props.user === undefined) return
-    await this.fetchPaybuttons()
-    await this.fetchWallets()
-    this.setState({ loading: false })
-  }
-
-  async fetchPaybuttons (): Promise<void> {
-    const userId = this.props.user?.userProfile.id
-    if (userId === undefined) return
-    const res = await fetch(`/api/paybuttons?userId=${userId}`, {
-      method: 'GET'
-    })
-    if (res.status === 200) {
-      this.setState({
-        paybuttons: await res.json()
-      })
-    }
-  }
-
-  async fetchWallets (): Promise<void> {
-    const userId = this.props.user?.userProfile.id
-    if (userId === undefined) return
-    const res = await fetch(`/api/wallets?userId=${userId}`, {
-      method: 'GET'
-    })
-    if (res.status === 200) {
-      this.setState({
-        wallets: (await res.json()).map(walletWithPaymentInfo => walletWithPaymentInfo.wallet)
-      })
-    }
-  }
-
-  async onSubmit (values: PaybuttonPOSTParameters): Promise<void> {
+  const onSubmit = async (values: PaybuttonPOSTParameters): Promise<void> => {
     const res = await fetch('/api/paybutton', {
       method: 'POST',
       headers: {
@@ -100,42 +23,33 @@ export default class Buttons extends React.Component<PaybuttonsProps, Paybuttons
       },
       body: JSON.stringify(values)
     })
+    const json = await res.json()
     if (res.status === 200) {
-      const json = await res.json()
-      this.setState({
-        paybuttons: [...this.state.paybuttons, json]
-      })
-      this.setState({
-        error: ''
-      })
+      // Show the new button right away; the wallets it was added to changed too.
+      void mutatePaybuttons(current => [...(current ?? []), json], { revalidate: false })
+      void mutateWallets()
+      setError('')
     } else {
-      const json = await res.json()
-      this.setState({
-        error: json.message
-      })
+      setError(json.message)
       setTimeout(() => {
-        this.setState({
-          error: ''
-        })
+        setError('')
       }, 2500)
     }
   }
 
-  render (): React.ReactElement {
-    if (this.props.user === undefined || this.state.loading) {
-      return (
-        <>
-          <TopBar title="Buttons" user={this.props.user?.stUser?.email} />
-          <Loading />
-        </>
-      )
-    }
+  if (user === undefined || paybuttons === undefined || walletsWithPaymentInfo === undefined) {
     return (
       <>
-        <TopBar title="Buttons" user={this.props.user.stUser?.email} />
-        <PaybuttonList paybuttons={this.state.paybuttons} />
-        <PaybuttonForm onSubmit={this.onSubmit.bind(this)} paybuttons={this.state.paybuttons} wallets={this.state.wallets} error={this.state.error} />
+        <TopBar title="Buttons" user={user?.stUser?.email} />
+        <Loading />
       </>
     )
   }
+  return (
+    <>
+      <TopBar title="Buttons" user={user.stUser?.email} />
+      <PaybuttonList paybuttons={paybuttons} />
+      <PaybuttonForm onSubmit={onSubmit} paybuttons={paybuttons} wallets={walletsWithPaymentInfo.map(w => w.wallet)} error={error} />
+    </>
+  )
 }

@@ -1,4 +1,5 @@
 import React, { ReactElement, useState } from 'react'
+import { updateCachedUserProfile } from 'utils/useUser'
 import style from './account.module.css'
 
 interface IProps {
@@ -22,6 +23,7 @@ export default function CsvRowCollapsing ({ initialValue }: IProps): ReactElemen
         body: JSON.stringify({ csvRowCollapsing: newValue })
       })
       if (res.status === 200) {
+        updateCachedUserProfile({ csvRowCollapsing: newValue })
         setError('')
         setSuccess('Updated successfully.')
       }

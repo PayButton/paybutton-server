@@ -1,18 +1,17 @@
 import React, { useState, useEffect } from 'react'
+import useSWR from 'swr'
 import dynamic from 'next/dynamic'
-import supertokensNode from 'supertokens-node'
-import * as SuperTokensConfig from '../../config/backendConfig'
-import Session from 'supertokens-node/recipe/session'
-import { GetServerSideProps } from 'next'
 import style from './dashboard.module.css'
-import { formatQuoteValue, removeUnserializableFields } from 'utils/index'
+import { formatQuoteValue } from 'utils/index'
 import { COOKIE_NAMES } from 'constants/index'
 import Leaderboard from 'components/Dashboard/Leaderboard'
 import { DashboardData, PeriodData } from 'redis/types'
 import { loadStateFromCookie, saveStateToCookie } from 'utils/cookies'
 import TopBar from 'components/TopBar'
-import { fetchUserWithSupertokens, UserWithSupertokens } from 'services/userService'
-import moment from 'moment-timezone'
+import { UserWithSupertokens } from 'services/userService'
+import { PaybuttonWithAddresses } from 'services/paybuttonService'
+import { API_KEYS, fetcherWithTimezone } from 'utils/fetcher'
+import { useUser } from 'utils/useUser'
 import SettingsIcon from '../../assets/settings-slider-icon.png'
 import Image from 'next/image'
 import Loading from 'components/Loading'
@@ -37,48 +36,43 @@ const NumberBlock = ({ value, text }: NumberBlockProps): JSX.Element => {
   )
 }
 
-export const getServerSideProps: GetServerSideProps = async (context) => {
-  // this runs on the backend, so we must call init on supertokens-node SDK
-  supertokensNode.init(SuperTokensConfig.backendConfig())
-  let session
-  try {
-    session = await Session.getSession(context.req, context.res)
-  } catch (err: any) {
-    if (err.type === Session.Error.TRY_REFRESH_TOKEN) {
-      return { props: { fromSupertokens: 'needs-refresh' } }
-    } else if (err.type === Session.Error.UNAUTHORISED) {
-      return { props: {} }
-    } else {
-      throw err
-    }
-  }
-
-  if (session === undefined) return
-  const userId = session.getUserId()
-  const user = await fetchUserWithSupertokens(userId)
-  removeUnserializableFields(user.userProfile)
-
-  return {
-    props: {
-      user
-    }
-  }
-}
-
 interface PaybuttonsProps {
   user: UserWithSupertokens
 }
 
-export default function Dashboard ({ user }: PaybuttonsProps): React.ReactElement {
-  const [dashboardData, setDashboardData] = useState<DashboardData>()
+export default function DashboardPage (): React.ReactElement {
+  const user = useUser()
+  if (user === undefined) {
+    return (
+      <>
+        <TopBar title="Dashboard" />
+        <Loading />
+      </>
+    )
+  }
+  return <Dashboard user={user} />
+}
+
+function Dashboard ({ user }: PaybuttonsProps): React.ReactElement {
   const [activePeriod, setActivePeriod] = useState<PeriodData>()
   const [activePeriodString, setActivePeriodString] = useState<PeriodString>('1M')
   const [totalString, setTotalString] = useState<string>()
   const [selectedButtonIds, setSelectedButtonIds] = useState<any[]>([])
   const [showFilters, setShowFilters] = useState<boolean>(false)
-  const [buttons, setButtons] = useState<any[]>([])
-  const [isLoading, setIsLoading] = useState<boolean>(false)
-  const [loadError, setLoadError] = useState<boolean>(false)
+  const { data: buttons = [] } = useSWR<PaybuttonWithAddresses[]>(API_KEYS.paybuttons)
+
+  let dashboardUrl = '/api/dashboard'
+  if (selectedButtonIds.length > 0) {
+    dashboardUrl += `?buttonIds=${selectedButtonIds.join(',')}`
+  }
+  // `dashboardData` stays the previous selection's while a new one loads, and
+  // `isLoading` is only true then, not while cached data is refreshed.
+  const { data: dashboardData, error, isLoading } = useSWR<DashboardData>(dashboardUrl, fetcherWithTimezone, {
+    keepPreviousData: true,
+    // While the server is still rebuilding its payment cache the data is partial.
+    refreshInterval: (latest) => latest?.cacheRebuilding === true ? 15000 : 0
+  })
+  const loadError = error !== undefined
 
   const setPeriodFromString = (data?: DashboardData, periodString?: PeriodString): void => {
     if (data === undefined) return
@@ -101,86 +95,13 @@ export default function Dashboard ({ user }: PaybuttonsProps): React.ReactElemen
     }
     saveStateToCookie(COOKIE_NAMES.DASHBOARD_FILTER, periodString)
   }
-  const getDataAndSetUpButtons = async (): Promise<void> => {
-    const paybuttons = await fetchPaybuttons()
-    setButtons(paybuttons)
-  }
-  const fetchPaybuttons = async (): Promise<any> => {
-    const res = await fetch(`/api/paybuttons?userId=${user?.userProfile.id}`, {
-      method: 'GET'
-    })
-    if (res.status === 200) {
-      return await res.json()
-    }
-  }
 
   useEffect(() => {
-    void getDataAndSetUpButtons()
-  }, [])
-
-  useEffect(() => {
-    // Set to false on cleanup so a request superseded by a newer filter
-    // selection can't overwrite the newer request's data or error state.
-    let isCurrent = true
-    const fetchData = async (): Promise<void> => {
-      setIsLoading(true)
-      setLoadError(false)
-      let url = 'api/dashboard'
-      if (selectedButtonIds.length > 0) {
-        url += `?buttonIds=${selectedButtonIds.join(',')}`
-      }
-      try {
-        const res = await fetch(url, {
-          headers: {
-            Timezone: moment.tz.guess()
-          }
-        })
-        if (!res.ok) {
-          throw new Error(`Failed to load dashboard: ${res.status}`)
-        }
-        const json = await res.json()
-        if (isCurrent) setDashboardData(json)
-      } catch (err) {
-        console.error(err)
-        if (isCurrent) setLoadError(true)
-      } finally {
-        if (isCurrent) setIsLoading(false)
-      }
-    }
-    void fetchData()
     const savedActivePeriodString = loadStateFromCookie(COOKIE_NAMES.DASHBOARD_FILTER, undefined) as (PeriodString | undefined)
     if (savedActivePeriodString !== undefined) {
       setActivePeriodString(savedActivePeriodString)
     }
-    return () => { isCurrent = false }
-  }, [selectedButtonIds])
-
-  useEffect(() => {
-    if (dashboardData?.cacheRebuilding !== true) return
-    let isCurrent = true
-    const timer = setTimeout(() => {
-      let url = 'api/dashboard'
-      if (selectedButtonIds.length > 0) {
-        url += `?buttonIds=${selectedButtonIds.join(',')}`
-      }
-      fetch(url, { headers: { Timezone: moment.tz.guess() } })
-        .then(async res => {
-          if (!res.ok) throw new Error(`Failed to refresh dashboard: ${res.status}`)
-          return await res.json()
-        })
-        .then(json => { if (isCurrent) setDashboardData(json) })
-        .catch(err => {
-          console.error(err)
-          // Polling stops here, so tell the user to refresh instead of
-          // promising values will update automatically.
-          if (isCurrent) setLoadError(true)
-        })
-    }, 15000)
-    return () => {
-      isCurrent = false
-      clearTimeout(timer)
-    }
-  }, [dashboardData?.cacheRebuilding, selectedButtonIds])
+  }, [])
 
   useEffect(() => {
     setPeriodFromString(dashboardData, activePeriodString)

@@ -1,0 +1,22 @@
+.bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  height: 3px;
+  width: 100%;
+  z-index: 10000;
+  background: var(--accent-color);
+  transform-origin: left;
+  animation: route-progress 8s cubic-bezier(0.1, 0.7, 0.1, 1) forwards;
+}
+
+@keyframes route-progress {
+  from { transform: scaleX(0); }
+  to { transform: scaleX(0.95); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bar {
+    animation: none;
+  }
+}

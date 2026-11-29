@@ -1,4 +1,6 @@
 import React, { ReactElement, useState, useEffect } from 'react'
+import { mutate } from 'swr'
+import { API_KEYS } from 'utils/fetcher'
 import { PaybuttonWithAddresses } from 'services/paybuttonService'
 import { useForm } from 'react-hook-form'
 import { PaybuttonPOSTParameters, PaybuttonPATCHParameters } from 'utils/validators'
@@ -58,6 +60,13 @@ export default function EditButtonForm ({ paybutton, refreshPaybutton }: IProps)
     try {
       const res = await axios.delete<PaybuttonWithAddresses>(`/api/paybutton/${paybuttonId}`)
       if (res.status === 200) {
+        // Drop it from the cached list, so the buttons page doesn't show it
+        // while it refreshes.
+        await mutate<PaybuttonWithAddresses[]>(
+          API_KEYS.paybuttons,
+          current => current?.filter(p => p.id !== paybuttonId),
+          { revalidate: false }
+        )
         void Router.push(`${config.websiteDomain}/buttons/`)
       }
     } catch (err: any) {

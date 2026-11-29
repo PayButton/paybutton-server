@@ -1,4 +1,5 @@
 import React, { useState, useMemo } from 'react'
+import { updateCachedUserProfile } from 'utils/useUser'
 import { useTimezoneSelect, allTimezones } from 'react-timezone-select'
 import Select from 'react-select'
 import style from './timezone-selector.module.css'
@@ -37,6 +38,7 @@ const TimezoneSelector: React.FC<TimezoneSelectorProps> = ({ value }) => {
           body: JSON.stringify({ timezone: selectedOption.value })
         })
         if (res.status === 200) {
+          updateCachedUserProfile({ preferredTimezone: selectedOption.value })
           setSelectedTimezone(selectedOption.value)
           setError('')
           setSuccess('Timezone updated successfully.')

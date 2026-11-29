@@ -70,6 +70,7 @@
     "socket.io-client": "^4.7.1",
     "supertokens-node": "^21.1.0",
     "supertokens-web-js": "^0.14.0",
+    "swr": "^2.2.5",
     "xecaddrjs": "^0.0.1"
   },
   "devDependencies": {

@@ -1,4 +1,6 @@
 import { useState } from 'react'
+import { mutate } from 'swr'
+import { API_KEYS } from 'utils/fetcher'
 import { UserWithSupertokens } from 'services/userService'
 import CreateOrganization from './CreateOrganization'
 import UpdateOrganization from './UpdateOrganization'
@@ -11,13 +13,18 @@ import Button from 'components/Button'
 
 interface IProps {
   user: UserWithSupertokens
-  organization: Organization
+  organization: Organization | null
   orgMembers: UserProfile[]
   setOrgMembers: Function
 }
 
 const ViewOrganization = ({ user, orgMembers, setOrgMembers, organization }: IProps): JSX.Element => {
-  const [org, setOrg] = useState(organization)
+  const [org, setOrgState] = useState<Organization | null>(organization)
+  // The organization is also cached for other pages and for the next visit.
+  const setOrg = (newOrg: Organization | null): void => {
+    setOrgState(newOrg)
+    void mutate(API_KEYS.organization)
+  }
   const [error, setError] = useState('')
   const [orgEdit, setOrgEdit] = useState('')
   const [loading, setLoading] = useState(false)

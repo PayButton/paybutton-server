@@ -10,6 +10,8 @@ import supertokensNode from 'supertokens-node'
 import { fetchOrganization, fetchInviteForToken } from 'services/organizationService'
 import { Organization, OrganizationInvite } from '@prisma/client'
 import { removeDateFields } from 'utils/index'
+import { mutate } from 'swr'
+import { API_KEYS, fetcher } from 'utils/fetcher'
 import { useRouter } from 'next/router'
 
 export const getServerSideProps: GetServerSideProps = async (context) => {
@@ -103,6 +105,8 @@ export default function JoinOrg ({ organization, organizationInvite }: IProps): 
       })
     })
     if (res.status === 200) {
+      // The account page shows the cached organization, which just changed.
+      await mutate(API_KEYS.organization, fetcher(API_KEYS.organization), { revalidate: false })
       void router.push('/account')
     } else {
       const data = await res.json()
