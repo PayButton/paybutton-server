@@ -3,6 +3,7 @@ import prisma from 'prisma-local/clientInstance'
 import { connectAddressToUser } from 'services/addressesOnUserProfileService'
 import { RESPONSE_MESSAGES, XEC_NETWORK_ID, BCH_NETWORK_ID } from 'constants/index'
 import { CacheGet } from 'redis/index'
+import { type AddressPaymentInfo } from 'services/addressService'
 
 export interface CreateWalletInput {
   userId: string
@@ -336,14 +337,21 @@ export interface WalletWithPaymentInfo {
   paymentInfo: WalletPaymentInfo
 }
 
-export async function getWalletBalance (wallet: WalletWithAddressesWithPaybuttons): Promise<WalletPaymentInfo> {
+export async function getWalletBalance (
+  wallet: WalletWithAddressesWithPaybuttons,
+  // Balances already fetched for the wallet's addresses, keyed by address string.
+  addressBalances?: Map<string, AddressPaymentInfo>
+): Promise<WalletPaymentInfo> {
   const ret: WalletPaymentInfo = {
     XECBalance: new Prisma.Decimal(0),
     BCHBalance: new Prisma.Decimal(0),
     paymentCount: 0
   }
+  const balances = addressBalances ??
+    await CacheGet.addressBalances(wallet.userAddresses.map(addr => addr.address.address))
   for (const addr of wallet.userAddresses) {
-    const addressPaymentInfo = await CacheGet.addressBalance(addr.address.address)
+    const addressPaymentInfo = balances.get(addr.address.address)
+    if (addressPaymentInfo === undefined) continue
     if (addr.address.networkId === XEC_NETWORK_ID) {
       ret.XECBalance = ret.XECBalance.plus(addressPaymentInfo.balance)
     }
@@ -353,6 +361,17 @@ export async function getWalletBalance (wallet: WalletWithAddressesWithPaybutton
     ret.paymentCount += addressPaymentInfo.paymentCount
   }
   return ret
+}
+
+export async function fetchWalletsWithPaymentInfoByUserId (userId: string): Promise<WalletWithPaymentInfo[]> {
+  const walletList = await fetchWalletArrayByUserId(userId)
+  const addressBalances = await CacheGet.addressBalances(
+    walletList.flatMap(w => w.userAddresses.map(addr => addr.address.address))
+  )
+  return await Promise.all(walletList.map(async wallet => ({
+    wallet,
+    paymentInfo: await getWalletBalance(wallet, addressBalances)
+  })))
 }
 
 export async function getUserDefaultWalletForNetworkId (userId: string, networkId: number): Promise<WalletWithAddressesWithPaybuttons> {

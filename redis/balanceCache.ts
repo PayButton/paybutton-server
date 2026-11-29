@@ -20,6 +20,13 @@ export const getCachedBalanceForAddress = async (addressString: string): Promise
   return paymentInfo
 }
 
+// One round trip for all the addresses; null for those not cached.
+export const getCachedBalancesForAddresses = async (addressStrings: string[]): Promise<Array<AddressPaymentInfo | null>> => {
+  if (addressStrings.length === 0) return []
+  const values = await redis.mget(addressStrings.map(getBalanceKey))
+  return values.map(v => (v === null ? null : JSON.parse(v)))
+}
+
 export const getBalanceForAddress = async (addressString: string): Promise<AddressPaymentInfo> => {
   let paymentInfo = await getCachedBalanceForAddress(addressString)
   if (paymentInfo === null) {

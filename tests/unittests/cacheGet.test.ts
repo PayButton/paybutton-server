@@ -1,4 +1,6 @@
 import { CacheGet } from 'redis/index'
+import { redis } from 'redis/clientInstance'
+import { getBalanceKey } from 'redis/balanceCache'
 import * as dashboardCache from 'redis/dashboardCache'
 import { DashboardData } from 'redis/types'
 
@@ -46,5 +48,33 @@ describe('CacheGet.dashboardData', () => {
     await expect(CacheGet.dashboardData('user-1', 'UTC')).rejects.toThrow('boom')
     await expect(CacheGet.dashboardData('user-1', 'UTC')).resolves.toEqual({})
     expect(mockedGetUserDashboardData).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('CacheGet.addressBalances', () => {
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  it('reads cached balances in one round trip and computes only the missing ones', async () => {
+    const cached = { balance: '5', paymentCount: 2 }
+    const computed = { balance: '7', paymentCount: 1 }
+    const mget = jest.spyOn(redis, 'mget').mockResolvedValue([JSON.stringify(cached), null] as any)
+    const addressBalance = jest.spyOn(CacheGet, 'addressBalance').mockResolvedValue(computed as any)
+
+    const balances = await CacheGet.addressBalances(['addr-cached', 'addr-missing', 'addr-cached'])
+
+    expect(mget).toHaveBeenCalledTimes(1)
+    expect(mget).toHaveBeenCalledWith([getBalanceKey('addr-cached'), getBalanceKey('addr-missing')])
+    expect(addressBalance).toHaveBeenCalledTimes(1)
+    expect(addressBalance).toHaveBeenCalledWith('addr-missing')
+    expect(balances.get('addr-cached')).toEqual(cached)
+    expect(balances.get('addr-missing')).toEqual(computed)
+  })
+
+  it('does not query redis for an empty list', async () => {
+    const mget = jest.spyOn(redis, 'mget')
+    expect((await CacheGet.addressBalances([])).size).toBe(0)
+    expect(mget).not.toHaveBeenCalled()
   })
 })

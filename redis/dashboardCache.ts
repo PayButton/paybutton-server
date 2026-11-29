@@ -383,20 +383,31 @@ export const getUserDashboardData = async function (userId: string, timezone: st
     const rebuilding = isBackgroundRebuildActive(userId)
     if (rebuilding) {
       dashboardData.cacheRebuilding = true
-    } else {
-      await cacheDashboardData(userId, dashboardData)
+    }
+    // Filtered results are never read back from the cache, so storing them would
+    // only evict the unfiltered dashboard.
+    if (!dashboardData.filtered) {
+      // Partial while rebuilding: keep it only briefly, so page visits and polls
+      // in that window don't each stream every payment again.
+      await cacheDashboardData(userId, dashboardData, rebuilding ? REBUILDING_DASHBOARD_TTL_SECONDS : undefined)
     }
     return dashboardData
   }
   return dashboardData
 }
 
-export const cacheDashboardData = async (userId: string, dashboardData: DashboardData): Promise<void> => {
+const REBUILDING_DASHBOARD_TTL_SECONDS = 10
+
+export const cacheDashboardData = async (userId: string, dashboardData: DashboardData, ttlSeconds?: number): Promise<void> => {
   const key = getDashboardSummaryKey(userId)
   const {
     ...cachable
   } = dashboardData
-  await redis.set(key, JSON.stringify(cachable))
+  if (ttlSeconds !== undefined) {
+    await redis.set(key, JSON.stringify(cachable), 'EX', ttlSeconds)
+  } else {
+    await redis.set(key, JSON.stringify(cachable))
+  }
 }
 
 export const getCachedDashboardData = async (userId: string): Promise<DashboardData | null> => {

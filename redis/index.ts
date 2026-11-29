@@ -3,7 +3,7 @@ import { PaybuttonWithAddresses } from 'services/paybuttonService'
 import { fetchTransactionsWithPaybuttonsAndPricesTouchedSince, TransactionsWithPaybuttonsAndPrices } from 'services/transactionService'
 import { fetchUsersForAddress } from 'services/userService'
 import { CACHE_CATCH_UP_MARGIN_MS, CACHE_CATCH_UP_MAX_ROUNDS, CACHE_REBUILD_FAILURE_BACKOFF_MS } from 'constants/index'
-import { clearBalanceCache, getBalanceForAddress, getBalanceKey, updateBalanceCacheFromTx } from './balanceCache'
+import { clearBalanceCache, getBalanceForAddress, getBalanceKey, getCachedBalancesForAddresses, updateBalanceCacheFromTx } from './balanceCache'
 import { bumpCacheGeneration, getCacheBuiltKey, getCacheClearEpoch, getCacheGeneration, setCacheEntriesIfUnchanged } from './cacheGeneration'
 import { clearDashboardCache, getUserDashboardData } from './dashboardCache'
 import { appendPaybuttonToAddressesCache, cacheManyTxs, clearPaymentCacheForAddress, generateAndCacheGroupedPaymentsAndInfoForAddress, getCachedPaymentsCountForUser, getPatchedWeekEntries, getPaymentList, initPaymentCache, removePaybuttonToAddressesCache } from './paymentCache'
@@ -248,6 +248,19 @@ export class CacheGet {
     return await this.executeCall(addressString, 'addressBalance', async () => {
       return await getBalanceForAddress(addressString)
     })
+  }
+
+  // Balances for many addresses, keyed by address string. Cached ones are read
+  // in a single round trip; the rest are computed one at a time, so a cold cache
+  // doesn't open a DB query per address at once.
+  static async addressBalances (addressStrings: string[]): Promise<Map<string, AddressPaymentInfo>> {
+    const unique = [...new Set(addressStrings)]
+    const cached = await getCachedBalancesForAddresses(unique)
+    const balances = new Map<string, AddressPaymentInfo>()
+    for (let i = 0; i < unique.length; i++) {
+      balances.set(unique[i], cached[i] ?? await this.addressBalance(unique[i]))
+    }
+    return balances
   }
 
   static async paymentsCount (userId: string, timezone: string): Promise<number> {

@@ -1,6 +1,6 @@
 import { setSession } from 'utils/setSession'
 import { parseCreateOrganizationPOSTRequest, parseUpdateOrganizationPUTRequest } from 'utils/validators'
-import { createOrganization, deleteOrganization, updateOrganization } from 'services/organizationService'
+import { createOrganization, deleteOrganization, fetchOrganizationForUser, fetchOrganizationMembers, updateOrganization } from 'services/organizationService'
 import { RESPONSE_MESSAGES } from 'constants/index'
 
 export default async (
@@ -9,6 +9,15 @@ export default async (
 ): Promise<void> => {
   await setSession(req, res, true)
   const session = req.session
+  if (req.method === 'GET') {
+    try {
+      const organization = await fetchOrganizationForUser(session.userId)
+      const members = organization === null ? [] : await fetchOrganizationMembers(organization.id)
+      res.status(200).json({ organization, members })
+    } catch (err: any) {
+      res.status(500).json({ statusCode: 500, message: err.message })
+    }
+  }
   if (req.method === 'POST') {
     try {
       const parsedValues = parseCreateOrganizationPOSTRequest({
