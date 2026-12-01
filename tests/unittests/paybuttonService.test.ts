@@ -42,12 +42,10 @@ describe('Create services', () => {
     prismaMock.address.upsert.mockResolvedValue(mockedPaybutton.addresses[0].address)
     prisma.address.upsert = prismaMock.address.upsert
 
-    prismaMock.network.findUnique.mockResolvedValue(mockedNetwork)
-    prisma.network.findUnique = prismaMock.network.findUnique
     const createPaybuttonInput = {
       userId: 'mocked-uid',
       name: 'mocked-name',
-      prefixedAddressList: ['mockednetwork:mockaddress'],
+      prefixedAddressList: ['ecash:mockaddress'],
       buttonData: '',
       url: '',
       description: '',
