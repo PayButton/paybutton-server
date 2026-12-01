@@ -67,9 +67,8 @@ export default class Buttons extends React.Component<PaybuttonsProps, Paybuttons
   }
 
   async fetchPaybuttons (): Promise<void> {
-    const userId = this.props.user?.userProfile.id
-    if (userId === undefined) return
-    const res = await fetch(`/api/paybuttons?userId=${userId}`, {
+    if (this.props.user === undefined) return
+    const res = await fetch('/api/paybuttons', {
       method: 'GET'
     })
     if (res.status === 200) {
@@ -80,9 +79,8 @@ export default class Buttons extends React.Component<PaybuttonsProps, Paybuttons
   }
 
   async fetchWallets (): Promise<void> {
-    const userId = this.props.user?.userProfile.id
-    if (userId === undefined) return
-    const res = await fetch(`/api/wallets?userId=${userId}`, {
+    if (this.props.user === undefined) return
+    const res = await fetch('/api/wallets', {
       method: 'GET'
     })
     if (res.status === 200) {

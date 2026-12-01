@@ -8,8 +8,11 @@ import * as walletService from 'services/walletService'
 import * as setSessionModule from 'utils/setSession'
 import walletEndpoint from 'pages/api/wallet/index'
 import walletIdEndpoint from 'pages/api/wallet/[id]'
+import walletsEndpoint from 'pages/api/wallets/index'
+import addressesEndpoint from 'pages/api/addresses/index'
+import paybuttonsEndpoint from 'pages/api/paybuttons/index'
 import { RESPONSE_MESSAGES } from 'constants/index'
-import { mockedWallet, mockedAddressList, mockedAddressesOnUserProfile } from '../mockedObjects'
+import { mockedWallet, mockedWalletList, mockedPaybuttonList, mockedAddressList, mockedAddressesOnUserProfile } from '../mockedObjects'
 
 // Routes that must be tied to the logged-in user. No database is needed:
 // prisma is mocked, and SuperTokens only reaches its core once a request
@@ -204,5 +207,66 @@ describe('DELETE /api/wallet/[id]', () => {
     expect(res.statusCode).toBe(400)
     expect(res._getJSONData()).toStrictEqual(RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400)
     expect(prismaMock.wallet.delete).not.toHaveBeenCalled()
+  })
+})
+
+// The list routes used to trust a `userId` query parameter and no session.
+describe.each([
+  {
+    route: 'GET /api/wallets',
+    endpoint: walletsEndpoint,
+    findMany: () => prismaMock.wallet.findMany,
+    result: mockedWalletList,
+    queriedUserId: (args: any) => args.where.providerUserId
+  },
+  {
+    route: 'GET /api/paybuttons',
+    endpoint: paybuttonsEndpoint,
+    findMany: () => prismaMock.paybutton.findMany,
+    result: mockedPaybuttonList,
+    queriedUserId: (args: any) => args.where.providerUserId
+  },
+  {
+    route: 'GET /api/addresses',
+    endpoint: addressesEndpoint,
+    findMany: () => prismaMock.address.findMany,
+    result: mockedAddressList,
+    queriedUserId: (args: any) => args.where.paybuttons.some.paybutton.providerUserId
+  }
+])('$route', ({ endpoint, findMany, result, queriedUserId }) => {
+  const options = (query: object): httpMocks.RequestOptions => ({ method: 'GET', query })
+
+  beforeEach(() => {
+    (findMany() as jest.Mock).mockResolvedValue(result)
+    prisma.wallet.findMany = prismaMock.wallet.findMany
+    prisma.paybutton.findMany = prismaMock.paybutton.findMany
+    prisma.address.findMany = prismaMock.address.findMany
+  })
+
+  it('Answers 401 and reads nothing without a session', async () => {
+    const res = await callWithoutSession(endpoint, options({ userId: OWNER_ID }))
+    expect(res.statusCode).toBe(401)
+    expect(findMany()).not.toHaveBeenCalled()
+  })
+
+  it('Lists what belongs to the session user', async () => {
+    const res = await callAsUser(OWNER_ID, endpoint, options({}))
+    expect(res.statusCode).toBe(200)
+    expect(res._getJSONData()).toHaveLength(result.length)
+    expect(findMany()).toHaveBeenCalledTimes(1)
+    expect(queriedUserId((findMany() as jest.Mock).mock.calls[0][0])).toBe(OWNER_ID)
+  })
+
+  it.each([
+    ['another user', OWNER_ID],
+    ['a list of users', [OWNER_ID, OTHER_USER_ID]],
+    ['an empty string', '']
+  ])('Ignores a userId sent in the query (%s)', async (_, userId) => {
+    const res = await callAsUser(OTHER_USER_ID, endpoint, options({ userId }))
+    expect(res.statusCode).toBe(200)
+    expect(findMany()).toHaveBeenCalledTimes(1)
+    const args = (findMany() as jest.Mock).mock.calls[0][0]
+    expect(queriedUserId(args)).toBe(OTHER_USER_ID)
+    expect(JSON.stringify(args)).not.toContain(OWNER_ID)
   })
 })

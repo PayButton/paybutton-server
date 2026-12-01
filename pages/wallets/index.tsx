@@ -72,12 +72,11 @@ export default class Wallets extends React.Component<WalletsProps, WalletsState>
   }
 
   async fetchWallets (): Promise<void> {
-    const userId = this.props.user?.userProfile.id
-    if (userId === undefined) return
-    const walletsResponse = await fetch(`/api/wallets?userId=${userId}`, {
+    if (this.props.user === undefined) return
+    const walletsResponse = await fetch('/api/wallets', {
       method: 'GET'
     })
-    const addressesResponse = await fetch(`/api/addresses?userId=${userId}&includePaybuttons=1`, {
+    const addressesResponse = await fetch('/api/addresses?includePaybuttons=1', {
       method: 'GET'
     })
     if (walletsResponse.status === 200) {
