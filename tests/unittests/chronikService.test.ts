@@ -15,6 +15,7 @@ import { fetchUnconfirmedTransactions, deleteTransactions, upsertTransaction, co
 import prisma from '../../prisma-local/clientInstance'
 import { executeAddressTriggers } from '../../services/triggerService'
 import { CacheSet } from '../../redis/index'
+import { rebuildPaymentSummaries } from '../../services/paymentSummaryService'
 
 process.env.WS_AUTH_KEY = 'test-auth-key'
 
@@ -85,6 +86,10 @@ jest.mock('../../redis/index', () => ({
   CacheSet: {
     addressesSynced: jest.fn()
   }
+}))
+
+jest.mock('../../services/paymentSummaryService', () => ({
+  rebuildPaymentSummaries: jest.fn(async () => 0)
 }))
 
 jest.mock('../../services/priceService', () => ({
@@ -1165,9 +1170,11 @@ describe('MultiBlockchainClient method coverage', () => {
     ]
     const linkPrices = connectTransactionsToPricesForAddresses as jest.Mock
     const invalidate = CacheSet.addressesSynced as jest.Mock
+    const rebuildSummaries = rebuildPaymentSummaries as jest.Mock
     const order: string[] = []
     linkPrices.mockReset().mockImplementation(async () => { order.push('prices') })
     invalidate.mockReset().mockImplementation(async () => { order.push('cache') })
+    rebuildSummaries.mockReset().mockImplementation(async () => { order.push('summaries'); return 1 })
     jest.spyOn(multiBlockchainClient, 'subscribeAddresses').mockResolvedValue()
     jest.spyOn(multiBlockchainClient, 'syncAddresses').mockImplementation(async () => {
       order.push('sync')
@@ -1178,7 +1185,8 @@ describe('MultiBlockchainClient method coverage', () => {
 
     expect(linkPrices).toHaveBeenCalledWith(['addr-1'])
     expect(invalidate).toHaveBeenCalledWith([validAddress])
-    expect(order).toEqual(['sync', 'prices', 'cache'])
+    expect(rebuildSummaries).toHaveBeenCalledWith(['addr-1'])
+    expect(order).toEqual(['sync', 'prices', 'cache', 'summaries'])
   })
 
   it('Should still invalidate caches and return the sync result if price linking fails', async () => {

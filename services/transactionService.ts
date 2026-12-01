@@ -8,7 +8,6 @@ import { CacheSet } from 'redis/index'
 import { redis } from 'redis/clientInstance'
 import { SimplifiedTransaction } from 'ws-service/types'
 import { OpReturnData, parseAddress } from 'utils/validators'
-import { generatePaymentFromTxWithInvoices } from 'redis/paymentCache'
 import { ButtonDisplayData, Payment } from 'redis/types'
 import moment from 'moment-timezone'
 import { v4 as uuidv4 } from 'uuid'
@@ -291,117 +290,6 @@ export async function fetchTransactionsWithPaybuttonsAndPricesForIdList (txIdLis
   })
 }
 
-/**
- * Yields all of an address's txs, oldest first, in pages of `pageSize`.
- * Pages by (timestamp, id) with a plain WHERE, not with Prisma's `cursor`: for
- * an orderBy that isn't unique, Prisma sends a cursor query without a LIMIT and
- * cuts the page out in memory, so every page read the address's whole remaining
- * history from the DB and a full read cost O(n²) rows.
- */
-export async function * generateTransactionsWithPaybuttonsAndPricesForAddress (addressId: string, pageSize = 1000): AsyncGenerator<TransactionsWithPaybuttonsAndPrices[]> {
-  let last: { timestamp: number, id: string } | undefined
-
-  while (true) {
-    const txs = await prisma.transaction.findMany({
-      where: {
-        addressId,
-        ...(last !== undefined
-          ? {
-              // After `last` in (timestamp, id) order. The redundant `gte` gives
-              // the DB a plain range on the (addressId, timestamp) index.
-              timestamp: { gte: last.timestamp },
-              OR: [
-                { timestamp: { gt: last.timestamp } },
-                { id: { gt: last.id } }
-              ]
-            }
-          : {})
-      },
-      include: {
-        address: {
-          include: {
-            paybuttons: {
-              include: {
-                paybutton: true
-              }
-            }
-          }
-        },
-        ...includePrices
-      },
-      orderBy: [
-        { timestamp: 'asc' },
-        { id: 'asc' }
-      ],
-      take: pageSize
-    })
-    if (txs.length === 0) break
-    const lastTx = txs[txs.length - 1]
-    last = { timestamp: lastTx.timestamp, id: lastTx.id }
-    yield txs as TransactionsWithPaybuttonsAndPrices[]
-  }
-}
-
-export interface TimestampRange {
-  min: number
-  max: number
-}
-
-/**
- * Oldest and newest tx timestamp of each given address, keyed by address id.
- * Addresses with no txs are left out. Uses only the (addressId, timestamp)
- * index, so it stays cheap for addresses with huge histories.
- */
-export async function fetchTxTimestampRangesByAddressId (addressIds: string[]): Promise<Map<string, TimestampRange>> {
-  const ranges = new Map<string, TimestampRange>()
-  if (addressIds.length === 0) return ranges
-  const rows = await prisma.transaction.groupBy({
-    by: ['addressId'],
-    where: { addressId: { in: addressIds } },
-    _min: { timestamp: true },
-    _max: { timestamp: true }
-  })
-  for (const row of rows) {
-    if (row._min.timestamp === null || row._max.timestamp === null) continue
-    ranges.set(row.addressId, { min: row._min.timestamp, max: row._max.timestamp })
-  }
-  return ranges
-}
-
-/**
- * Txs of an address created, updated or linked to prices at or after `since`:
- * what a cache rebuild that started reading at `since` may have missed. Same
- * shape as generateTransactionsWithPaybuttonsAndPricesForAddress yields.
- */
-export async function fetchTransactionsWithPaybuttonsAndPricesTouchedSince (addressId: string, since: Date): Promise<TransactionsWithPaybuttonsAndPrices[]> {
-  const txs = await prisma.transaction.findMany({
-    where: {
-      addressId,
-      OR: [
-        { createdAt: { gte: since } },
-        { updatedAt: { gte: since } },
-        { prices: { some: { createdAt: { gte: since } } } }
-      ]
-    },
-    include: {
-      address: {
-        include: {
-          paybuttons: {
-            include: {
-              paybutton: true
-            }
-          }
-        }
-      },
-      ...includePrices
-    },
-    orderBy: {
-      timestamp: 'asc'
-    }
-  })
-  return txs as TransactionsWithPaybuttonsAndPrices[]
-}
-
 export async function fetchPaginatedAddressTransactions (addressString: string, page: number, pageSize: number, orderBy?: string, orderDesc = true): Promise<TransactionWithAddressAndPrices[]> {
   const orderByQuery = transactionOrderBy(orderBy, orderDesc)
   const parsedAddress = parseAddress(addressString)
@@ -494,16 +382,20 @@ export async function upsertTransaction (
   if (transactionData.amount === new Prisma.Decimal(0)) { // out transactions
     return { tx: undefined, created: false }
   }
+  const txKey = {
+    Transaction_hash_addressId_unique_constraint: {
+      hash: transactionData.hash,
+      addressId: transactionData.addressId
+    }
+  }
+  // Where the tx was before, if it exists: its payment summary bucket has to be
+  // refreshed too when the update below moves it to another timestamp.
+  const previous = await prisma.transaction.findUnique({ where: txKey, select: { timestamp: true } })
   // we don't use `create` to ignore conflicts between the sync and the subscription
   const createdTx = await prisma.transaction.upsert({
     create: transactionData,
     include: includeAddressAndPrices,
-    where: {
-      Transaction_hash_addressId_unique_constraint: {
-        hash: transactionData.hash,
-        addressId: transactionData.addressId
-      }
-    },
+    where: txKey,
     update: {
       confirmed: transactionData.confirmed,
       timestamp: transactionData.timestamp
@@ -515,7 +407,7 @@ export async function upsertTransaction (
   const allPrices = await fetchPricesForNetworkAndTimestamp(Number(networkId), ts, prisma, true)
   await connectTransactionToPrices(createdTx, prisma, allPrices)
   const txWithPaybuttonsAndPrices = await fetchTransactionWithPaybuttonsAndPrices(createdTx.id)
-  await CacheSet.txCreation(txWithPaybuttonsAndPrices)
+  await CacheSet.txCreation(txWithPaybuttonsAndPrices, previous?.timestamp)
   return {
     tx: txWithPaybuttonsAndPrices,
     created
@@ -728,9 +620,10 @@ let connectAllTransactionsToPricesRun: Promise<void> | undefined
 const addressesPendingCacheInvalidation = new Set<string>()
 
 /**
- * Drop the payment, balance and dashboard caches of these addresses. Addresses
- * whose invalidation fails stay queued and are retried by the next call (or the
- * next connectAllTransactionsToPrices run in this process).
+ * Mark the payment summaries of these addresses stale and drop their balance
+ * and dashboard caches. Addresses whose invalidation fails stay queued and are
+ * retried by the next call (or the next connectAllTransactionsToPrices run in
+ * this process).
  */
 export async function invalidateCachesForAddresses (addresses: string[]): Promise<void> {
   addresses.forEach(a => addressesPendingCacheInvalidation.add(a))
@@ -771,8 +664,8 @@ export async function connectAllTransactionsToPrices (): Promise<void> {
 
 async function runConnectAllTransactionsToPrices (): Promise<void> {
   console.log('[PRICES] Started connecting txs to prices.')
-  // Addresses whose cached payments were built while these txs were unpriced
-  // (and so left them out); their caches are dropped once the txs are linked.
+  // Addresses whose payment summaries were built while these txs were unpriced
+  // (and so left them out); they are invalidated once the txs are linked.
   const trackLinked = (txs: Array<{ id: string, address: { address: string } }>, linkedIds: string[]): void => {
     const linked = new Set(linkedIds)
     for (const t of txs) {
@@ -1192,7 +1085,7 @@ async function persistManyTransactionRows (
 
 /**
  * Bulk sync path: persist txs + inputs only. The caller (commitTransactionsBatch)
- * links prices per batch; the Redis cache is invalidated after the sync, and
+ * links prices per batch and invalidates payment summaries and caches, and
  * connectAllTransactionsToPrices retries any txs left unpriced.
  */
 export async function createManyTransactionsForSync (
@@ -1239,7 +1132,9 @@ export async function createManyTransactions (
     persistedIds
   )
 
-  void CacheSet.txsCreation(txsWithPaybuttonsAndPrices)
+  void CacheSet.txsCreation(txsWithPaybuttonsAndPrices, [...new Set(updated.map(t => t.addressId))]).catch((err: any) => {
+    console.error(`[CACHE] Failed to update caches for ${txsWithPaybuttonsAndPrices.length} created txs: ${String(err?.message ?? err)}`)
+  })
 
   return txsWithPaybuttonsAndPrices
 }
@@ -1262,6 +1157,12 @@ export async function deleteTransactions (transactions: TransactionWithAddressAn
       }
     })
   ))
+  try {
+    await CacheSet.txsDeletion(transactions)
+  } catch (err: any) {
+    // The txs are gone either way; don't report the deletion itself as failed.
+    console.error(`[CACHE] Failed to update caches for ${transactions.length} deleted txs: ${String(err?.message ?? err)}`)
+  }
 }
 
 export async function markTransactionsOrphaned (hash: string): Promise<void> {
@@ -1347,24 +1248,6 @@ export const getTransactionValueInCurrency = (transaction: TransactionWithAddres
   }
 
   return result[currency]
-}
-
-export async function getOldestPositiveTxForUser (userId: string): Promise<Transaction | null> {
-  return await prisma.transaction.findFirst({
-    where: {
-      address: {
-        userProfiles: {
-          some: {
-            userId
-          }
-        }
-      },
-      amount: {
-        gt: 0
-      }
-    },
-    orderBy: { timestamp: 'asc' }
-  })
 }
 
 export async function getPaymentsByUserIdOrderedByButtonName (
@@ -1477,6 +1360,50 @@ export async function getPaymentsByUserIdOrderedByButtonName (
   })
 
   return payments
+}
+
+export const generatePaymentFromTxWithInvoices = (tx: TransactionWithAddressAndPricesAndInvoices, userId?: string): Payment => {
+  // Txs can be left without price links when price data is missing for their
+  // timestamp (see connectTransactionsListToPrices); connectAllTransactionsToPrices
+  // retries them later. Don't fail the whole payments listing over one of them.
+  let values: QuoteValues
+  if (tx.prices.length !== N_OF_QUOTES) {
+    console.warn(`[PAYMENTS] tx ${tx.hash} has missing price links (${tx.prices.length}/${N_OF_QUOTES}), using zero fiat values`)
+    values = { usd: new Prisma.Decimal(0), cad: new Prisma.Decimal(0) }
+  } else {
+    values = getTransactionValue(tx)
+  }
+  let buttonDisplayDataList: Array<{ name: string, id: string}> = []
+  if (tx.address.paybuttons !== undefined) {
+    buttonDisplayDataList = tx.address.paybuttons.map(
+      (conn) => {
+        return {
+          name: conn.paybutton.name,
+          id: conn.paybutton.id,
+          providerUserId: conn.paybutton.providerUserId
+        }
+      }
+    )
+  } else {
+    console.warn('Orphan address:', tx.address.address)
+  }
+  let invoices = null
+  if (tx.invoices.length > 0) {
+    invoices = tx.invoices.filter(invoice => {
+      return invoice !== null && invoice.userId === userId
+    })
+  }
+  return {
+    id: tx.id,
+    timestamp: tx.timestamp,
+    values,
+    amount: tx.amount,
+    networkId: tx.address.networkId,
+    hash: tx.hash,
+    buttonDisplayDataList,
+    address: tx.address.address,
+    invoices: invoices ?? []
+  }
 }
 
 export async function fetchAllPaymentsByUserIdWithPagination (

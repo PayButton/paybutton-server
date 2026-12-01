@@ -1,6 +1,7 @@
 import { flattenTimestamp } from '../services/priceService'
 import prisma from 'prisma-local/clientInstance'
 import { connectTransactionsListToPrices } from 'services/transactionService'
+import { invalidatePaymentSummaries } from 'services/paymentSummaryService'
 import { Transaction } from '@prisma/client'
 import moment from 'moment'
 import { exit } from 'process'
@@ -88,6 +89,9 @@ async function fixMisconnectedTxs (): Promise<void> {
       console.log(`[${viewedCount}/${total}] Fixing ${txsToFix.length} txs...`)
       console.log('Tx ids:\n', txsToFix.map(t => t.id).join('\n'))
       await connectTransactionsListToPrices(txsToFix)
+      // Their payment summaries still group these txs under the old prices;
+      // the jobs process rebuilds the ones marked stale.
+      await invalidatePaymentSummaries({ addressIds: txsToFix.map(t => t.addressId) })
       console.log(`[${viewedCount}/${total}] Finished fixing ${txsToFix.length} txs.`)
     }
     console.log(`[${viewedCount}/${total}]`)

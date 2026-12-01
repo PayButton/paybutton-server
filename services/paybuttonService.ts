@@ -157,7 +157,6 @@ export async function createPaybutton (values: CreatePaybuttonInput): Promise<Cr
   // This has to be done before, or the connection
   // on relation tables to these addresses will fail
   const addressIdList: string[] = []
-  const updatedAddressStringList: string[] = []
   const createdAddresses: addressService.AddressWithTransactions[] = []
 
   // Prevent IFP addresses from being created
@@ -169,9 +168,7 @@ export async function createPaybutton (values: CreatePaybuttonInput): Promise<Cr
     values.prefixedAddressList.map(async (address) => {
       const upsertedAddress = await addressService.upsertAddress(address, prisma)
       addressIdList.push(upsertedAddress.id)
-      if (upsertedAddress.createdAt.getTime() !== upsertedAddress.updatedAt.getTime()) {
-        updatedAddressStringList.push(upsertedAddress.address)
-      } else {
+      if (upsertedAddress.createdAt.getTime() === upsertedAddress.updatedAt.getTime()) {
         createdAddresses.push(upsertedAddress)
       }
     })
@@ -209,11 +206,7 @@ export async function createPaybutton (values: CreatePaybuttonInput): Promise<Cr
       },
       include: includeAddresses
     })
-    await CacheSet.paybuttonCreation({
-      addressStringList: updatedAddressStringList,
-      paybutton: pb,
-      userId: values.userId
-    })
+    await CacheSet.paybuttonCreation({ userId: values.userId })
     return {
       paybutton: pb,
       createdAddresses: createdAddresses.map(addrObj => addrObj.address)
@@ -243,11 +236,7 @@ export async function deletePaybutton (values: DeletePaybuttonInput): Promise<Pa
       include: includeAddresses
     })
   })
-  await CacheSet.paybuttonDeletion({
-    addressStringList: addressIdListToRemove,
-    paybutton: deleted,
-    userId: values.userId
-  })
+  await CacheSet.paybuttonDeletion({ userId: values.userId })
   return deleted
 }
 
@@ -376,7 +365,7 @@ export async function updatePaybutton (params: UpdatePaybuttonInput): Promise<Up
   })
 
   // Get new addresses (for this button) that already exist in some
-  // other button. This will be important to update the cache.
+  // other button, to tell them apart from the ones created just now.
   const addressesThatAlreadyExistedStringList = (await prisma.address.findMany({
     where: {
       paybuttons: {
@@ -394,11 +383,7 @@ export async function updatePaybutton (params: UpdatePaybuttonInput): Promise<Up
       address: true
     }
   })).map(obj => obj.address)
-  await CacheSet.paybuttonUpdate({
-    addressStringList: addressesThatAlreadyExistedStringList,
-    paybutton,
-    userId: params.userId
-  })
+  await CacheSet.paybuttonUpdate({ userId: params.userId })
   return {
     paybutton,
     createdAddresses: paybuttonNewAddresses
