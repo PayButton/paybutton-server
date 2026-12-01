@@ -1,7 +1,7 @@
 import { BlockInfo, ChronikClient, ConnectionStrategy, ScriptUtxo, Tx, WsConfig, WsEndpoint, WsMsgClient, WsSubScriptClient } from 'chronik-client'
 import { encodeCashAddress, decodeCashAddress } from 'ecashaddrjs'
 import { AddressWithTransaction, BlockchainInfo, TransactionDetails, ProcessedMessages, SubbedAddressesLog, SyncAndSubscriptionReturn, SubscriptionReturn, SimpleBlockInfo } from 'types/chronikTypes'
-import { CHRONIK_MESSAGE_CACHE_DELAY, RESPONSE_MESSAGES, XEC_TIMESTAMP_THRESHOLD, XEC_NETWORK_ID, BCH_NETWORK_ID, BCH_TIMESTAMP_THRESHOLD, CHRONIK_FETCH_N_TXS_PER_PAGE, KeyValueT, NETWORK_IDS_FROM_SLUGS, SOCKET_MESSAGES, NETWORK_IDS, NETWORK_TICKERS, MainNetworkSlugsType, MAX_MEMPOOL_TXS_TO_PROCESS_AT_A_TIME, MEMPOOL_PROCESS_DELAY, CHRONIK_INITIALIZATION_DELAY, LATENCY_TEST_CHECK_DELAY, INITIAL_ADDRESS_SYNC_FETCH_CONCURRENTLY, TX_EMIT_BATCH_SIZE, DB_COMMIT_BATCH_SIZE, MAX_TXS_PER_ADDRESS, TX_BATCH_POLLING_DELAY, CHRONIK_TRIES, CHRONIK_RETRY_DELAY_MS } from 'constants/index'
+import { CHRONIK_MESSAGE_CACHE_DELAY, RESPONSE_MESSAGES, XEC_TIMESTAMP_THRESHOLD, XEC_NETWORK_ID, BCH_NETWORK_ID, BCH_TIMESTAMP_THRESHOLD, CHRONIK_FETCH_N_TXS_PER_PAGE, KeyValueT, NETWORK_IDS_FROM_SLUGS, SOCKET_MESSAGES, NETWORK_IDS, NETWORK_TICKERS, MainNetworkSlugsType, MAX_MEMPOOL_TXS_TO_PROCESS_AT_A_TIME, MAX_CONFIRMED_TXS_TO_PROCESS_AT_A_TIME, MEMPOOL_PROCESS_DELAY, CONFIRMED_TX_PROCESS_DELAY, CHRONIK_INITIALIZATION_DELAY, CHRONIK_SYNCING_WAIT_TIMEOUT_MS, LATENCY_TEST_CHECK_DELAY, INITIAL_ADDRESS_SYNC_FETCH_CONCURRENTLY, TX_EMIT_BATCH_SIZE, DB_COMMIT_BATCH_SIZE, MAX_TXS_PER_ADDRESS, TX_BATCH_POLLING_DELAY, SLOW_ADDRESS_SYNC_LOG_THRESHOLD, SLOWEST_ADDRESSES_TO_LOG, CHRONIK_HTTP_MAX_TRIES, CHRONIK_HTTP_BASE_DELAY_MS, CHRONIK_WS_BASE_DELAY_MS, CHRONIK_WS_MAX_DELAY_MS } from 'constants/index'
 import { productionAddresses } from 'prisma-local/seeds/addresses'
 import prisma from 'prisma-local/clientInstance'
 import {
@@ -15,8 +15,12 @@ import {
   markTransactionsOrphaned,
   upsertTransaction,
   getSimplifiedTransactions,
-  getSimplifiedTrasaction
+  getSimplifiedTrasaction,
+  connectTransactionsToPricesForAddresses,
+  connectTransactionsListToPrices,
+  invalidateCachesForAddresses
 } from './transactionService'
+import { CacheSet } from 'redis/index'
 import {
   updateClientPaymentStatus,
   getClientPayment
@@ -28,6 +32,7 @@ import { fetchAddressesArray, fetchAllAddressesForNetworkId, getEarliestUnconfir
 import * as ws from 'ws'
 import { BroadcastTxData } from 'ws-service/types'
 import config from 'config'
+import { SyncProgressTracker } from 'redis/syncProgress'
 import io, { Socket } from 'socket.io-client'
 import moment from 'moment'
 import { OpReturnData, parseError, parseOpReturnData } from 'utils/validators'
@@ -137,6 +142,16 @@ export class ChronikBlockchainClient {
   mempoolTxsBeingProcessed!: number
 
   private latencyTestFinished: boolean
+  // Bumped every time a new chronik WS endpoint is created, so callbacks and
+  // retry loops belonging to a replaced endpoint can tell they are stale.
+  private wsGeneration = 0
+  private wsClosedOnPurpose = false
+  // Whether a WS connection has been opened before, so later ones are reconnects.
+  private wsHasConnected = false
+  // Post-reconnect backfill in progress, and whether another reconnect asked for one meanwhile.
+  private wsBackfillRun: Promise<void> | undefined
+  private wsBackfillPending = false
+  private confirmedTxsBeingProcessed = 0
 
   constructor (networkSlug: string) {
     this.latencyTestFinished = false
@@ -154,12 +169,10 @@ export class ChronikBlockchainClient {
         config.networkBlockchainURLs[networkSlug]
       )
       this.latencyTestFinished = true
-      this.chronikWSEndpoint = this.chronik.ws(this.getWsConfig())
-      this.confirmedTxsHashesFromLastBlock = []
-      void this.chronikWSEndpoint.waitForOpen()
-      this.chronikWSEndpoint.subscribeToBlocks()
-      this.lastProcessedMessages = { confirmed: {}, unconfirmed: {} }
       this.CHRONIK_MSG_PREFIX = `[CHRONIK — ${networkSlug}]`
+      this.confirmedTxsHashesFromLastBlock = []
+      this.openWs()
+      this.lastProcessedMessages = { confirmed: {}, unconfirmed: {} }
       this.wsEndpoint = io(`${config.wsBaseURL}/broadcast`, {
         query: {
           key: process.env.WS_AUTH_KEY
@@ -179,6 +192,90 @@ export class ChronikBlockchainClient {
       }
       await new Promise(resolve => setTimeout(resolve, LATENCY_TEST_CHECK_DELAY))
     }
+  }
+
+  private isCurrentWs (generation: number): boolean {
+    return !this.wsClosedOnPurpose && generation === this.wsGeneration
+  }
+
+  // Creates a fresh chronik WS endpoint (carrying over the given address
+  // subscriptions) and keeps trying to connect it until it opens or is replaced.
+  private openWs (addresses: string[] = []): void {
+    const generation = ++this.wsGeneration
+    const endpoint = this.chronik.ws(this.getWsConfig(generation))
+    endpoint.subscribeToBlocks()
+    for (const addr of addresses) {
+      endpoint.subscribeToAddress(addr)
+    }
+    this.chronikWSEndpoint = endpoint
+    void this.connectWsWithRetry(endpoint, generation)
+  }
+
+  private async connectWsWithRetry (endpoint: WsEndpoint, generation: number, baseDelay = CHRONIK_WS_BASE_DELAY_MS): Promise<void> {
+    // Never give up: without this socket no new payments are detected and no triggers run.
+    for (let attempt = 1; this.isCurrentWs(generation); attempt++) {
+      try {
+        await endpoint.waitForOpen()
+        if (!this.isCurrentWs(generation)) return
+        console.log(`${this.CHRONIK_MSG_PREFIX}: WebSocket connected.`)
+        if (this.wsHasConnected) {
+          void this.backfillAfterReconnect()
+        }
+        this.wsHasConnected = true
+        return
+      } catch (err: any) {
+        const delay = Math.min(baseDelay * Math.pow(2, Math.min(attempt - 1, 16)), CHRONIK_WS_MAX_DELAY_MS)
+        console.error(`${this.CHRONIK_MSG_PREFIX}: WebSocket connection attempt ${attempt} failed: ${err.message as string}. Retrying in ${delay / 1000}s...`)
+        await new Promise(resolve => setTimeout(resolve, delay))
+      }
+    }
+  }
+
+  // Txs that hit the mempool or a block while the WS was down never produce a WS
+  // message, so their payments, triggers and client payment statuses would be
+  // missed until the next restart. After each reconnect, sync the subscribed
+  // addresses to catch them.
+  // Runs one at a time; reconnects during a run schedule a single follow-up run.
+  public async backfillAfterReconnect (): Promise<void> {
+    if (this.wsBackfillRun !== undefined) {
+      this.wsBackfillPending = true
+      return
+    }
+    this.wsBackfillRun = (async () => {
+      do {
+        this.wsBackfillPending = false
+        const subscribed = this.getSubscribedAddresses()
+        if (subscribed.length === 0) continue
+        try {
+          const addresses = await fetchAddressesArray(subscribed)
+          console.log(`${this.CHRONIK_MSG_PREFIX}: Syncing ${addresses.length} subscribed addresses for txs missed while the WebSocket was down...`)
+          const { failedAddressesWithErrors, successfulAddressesWithCount } = await this.syncAddresses(addresses, true, true)
+          const missed = Object.values(successfulAddressesWithCount).reduce((p, c) => p + c, 0)
+          const failed = Object.keys(failedAddressesWithErrors).length
+          console.log(`${this.CHRONIK_MSG_PREFIX}: Post-reconnect sync found ${missed} missed txs (${failed} addresses failed).`)
+        } catch (err: any) {
+          console.error(`${this.CHRONIK_MSG_PREFIX}: Post-reconnect sync failed: ${err.message as string}`)
+        }
+      } while (this.wsBackfillPending)
+    })()
+    try {
+      await this.wsBackfillRun
+    } finally {
+      this.wsBackfillRun = undefined
+    }
+  }
+
+  private async handleWsEnded (generation: number): Promise<void> {
+    if (!this.isCurrentWs(generation)) return
+    console.log(`${this.CHRONIK_MSG_PREFIX}: Reconnecting chronik WebSocket in ${CHRONIK_WS_BASE_DELAY_MS / 1000}s...`)
+    await new Promise(resolve => setTimeout(resolve, CHRONIK_WS_BASE_DELAY_MS))
+    if (!this.isCurrentWs(generation)) return
+    this.openWs(this.getSubscribedAddresses())
+  }
+
+  public closeWs (): void {
+    this.wsClosedOnPurpose = true
+    this.chronikWSEndpoint?.close()
   }
 
   public getUrls (): string[] {
@@ -240,8 +337,8 @@ export class ChronikBlockchainClient {
   private async chronikCallWithRetry<T> (
     label: string,
     fn: () => Promise<T>,
-    tries = CHRONIK_TRIES,
-    delayMs = CHRONIK_RETRY_DELAY_MS
+    tries = CHRONIK_HTTP_MAX_TRIES,
+    delayMs = CHRONIK_HTTP_BASE_DELAY_MS
   ): Promise<T> {
     for (let i = 0; i < tries - 1; i++) {
       try {
@@ -358,6 +455,27 @@ export class ChronikBlockchainClient {
     return txsPage.txs
   }
 
+  private logSyncTimings (
+    logPrefix: string,
+    startedAt: number,
+    timings: Array<{ address: string, ms: number, chronikMs: number, pages: number, newTxs: number }>
+  ): void {
+    const totalPages = timings.reduce((sum, t) => sum + t.pages, 0)
+    const totalChronikMs = timings.reduce((sum, t) => sum + t.chronikMs, 0)
+    const withNewTxs = timings.filter(t => t.newTxs > 0).length
+    console.log(
+      `${logPrefix} <<< Fetched ${timings.length} addresses in ${((Date.now() - startedAt) / 1000).toFixed(1)}s: ` +
+      `${withNewTxs} with new txs, ${totalPages} chronik pages, ${(totalChronikMs / 1000).toFixed(1)}s total chronik time.`
+    )
+    const slowest = [...timings].sort((a, b) => b.ms - a.ms).slice(0, SLOWEST_ADDRESSES_TO_LOG)
+    for (const t of slowest) {
+      console.log(
+        `${logPrefix} slowest: ${t.address} ${(t.ms / 1000).toFixed(1)}s, ${t.pages} pages, ${t.newTxs} new txs ` +
+        `(chronik ${(t.chronikMs / 1000).toFixed(1)}s).`
+      )
+    }
+  }
+
   /*
    * For each address, fetch pages in parallel (“burst”),
    * then use the burst’s newest/oldest timestamps to decide whether to continue.
@@ -376,6 +494,11 @@ export class ChronikBlockchainClient {
 
     const chronikTxs: ChronikTxWithAddress[] = []
     const completedAddresses: string[] = []
+    // Per-address timings, to find what makes a startup sync slow. "waited" is
+    // time not spent fetching from chronik: mostly paused while batches are
+    // committed to the DB.
+    const fetchStartedAt = Date.now()
+    const addressTimings: Array<{ address: string, ms: number, chronikMs: number, pages: number, newTxs: number }> = []
 
     let producersPaused = false
     const producerPauseWaiters: Array<() => void> = []
@@ -443,6 +566,9 @@ export class ChronikBlockchainClient {
       let nextBurstBasePageIndex = 0
       let hasReachedStoppingCondition = false
       let newTxs = 0
+      const addressStartedAt = Date.now()
+      let chronikMs = 0
+      let pagesFetched = 0
 
       try {
         while (!hasReachedStoppingCondition) {
@@ -451,11 +577,19 @@ export class ChronikBlockchainClient {
           const pageIndex = nextBurstBasePageIndex
           let pageTxs: Tx[] = []
 
+          const pageStartedAt = Date.now()
           try {
             pageTxs = await this.getPaginatedTxs(address.address, pageIndex, CHRONIK_FETCH_N_TXS_PER_PAGE)
+            pagesFetched++
           } catch (err: any) {
             console.warn(`${addrLogPrefix} page=${pageIndex} failed: ${err.message as string}`)
             pageTxs = []
+          } finally {
+            chronikMs += Date.now() - pageStartedAt
+          }
+
+          if (pageIndex === 0 && pageTxs.length > 0 && lastSyncedTimestampSeconds === 0) {
+            console.log(`${addrLogPrefix} never synced (no lastSynced), fetching its full history.`)
           }
 
           if (pageIndex === 0 && pageTxs.length === 0) {
@@ -496,12 +630,17 @@ export class ChronikBlockchainClient {
           }
           newTxs += newTxsInThisPage
         }
-        if (newTxs > 0) {
-          console.log(`${addrLogPrefix} ${newTxs} new txs.`)
-        }
       } catch (err: any) {
         console.error(`${logPrefix}: address job failed: ${err.message as string}`)
       } finally {
+        const ms = Date.now() - addressStartedAt
+        addressTimings.push({ address: address.address, ms, chronikMs, pages: pagesFetched, newTxs })
+        if (newTxs > 0 || ms > SLOW_ADDRESS_SYNC_LOG_THRESHOLD) {
+          console.log(
+            `${addrLogPrefix} ${newTxs} new txs, ${pagesFetched} pages in ${(ms / 1000).toFixed(1)}s ` +
+            `(chronik ${(chronikMs / 1000).toFixed(1)}s, waited ${((ms - chronikMs) / 1000).toFixed(1)}s).`
+          )
+        }
         completedAddresses.push(address.address)
       }
     }
@@ -573,6 +712,8 @@ export class ChronikBlockchainClient {
     if (activeWorkers.size > 0) {
       await Promise.all(Array.from(activeWorkers))
     }
+
+    this.logSyncTimings(logPrefix, fetchStartedAt, addressTimings)
 
     // Final TX flush after all addresses processed
     if (chronikTxs.length >= TX_EMIT_BATCH_SIZE) {
@@ -698,14 +839,24 @@ export class ChronikBlockchainClient {
     return details
   }
 
-  private getWsConfig (): WsConfig {
+  private getWsConfig (generation: number): WsConfig {
     return {
       onMessage: (msg: WsMsgClient) => { void this.processWsMessage(msg) },
       onError: (e: ws.ErrorEvent) => { console.log(`${this.CHRONIK_MSG_PREFIX}: Chronik webSocket error, type: ${e.type} | message: ${e.message} | error: ${e.error as string}`) },
-      onReconnect: (_: ws.Event) => { console.log(`${this.CHRONIK_MSG_PREFIX}: Chronik webSocket unexpectedly closed.`) },
       onConnect: (_: ws.Event) => { console.log(`${this.CHRONIK_MSG_PREFIX}: Chronik webSocket connection (re)established.`) },
-      onEnd: (e: ws.Event) => { console.log(`${this.CHRONIK_MSG_PREFIX}: Chronik WebSocket ended, type: ${e.type}.`) },
-      autoReconnect: true
+      // chronik-client's own reconnect is unreliable: a socket error marks the
+      // endpoint as manually closed (so it never reconnects), and a failed failover
+      // round is not retried. With autoReconnect off every close ends up in onEnd
+      // (onReconnect is never called), and we reconnect from there ourselves.
+      onEnd: (e: ws.Event) => {
+        // The close code tells who ended it: 1006 means the connection dropped
+        // without a close frame (network/NAT/firewall), while 1000/1001 or other
+        // codes with a reason mean the server or a proxy closed it on purpose.
+        const { code, reason, wasClean } = e as ws.CloseEvent
+        console.log(`${this.CHRONIK_MSG_PREFIX}: Chronik WebSocket ended, type: ${e.type}, code: ${code}, reason: ${reason === '' ? '(none)' : reason}, clean: ${String(wasClean)}.`)
+        void this.handleWsEnded(generation)
+      },
+      autoReconnect: false
     }
   }
 
@@ -755,13 +906,32 @@ export class ChronikBlockchainClient {
     return result
   }
 
+  // At startup, lets a running sync of the tx's addresses finish before the
+  // mempool handler persists it. Both paths tolerate the other inserting first
+  // (upsert / createMany skipDuplicates), so this is only an ordering nicety and
+  // must never block for good: a sync that died leaves `syncing` set, and with
+  // MAX_MEMPOOL_TXS_TO_PROCESS_AT_A_TIME handlers stuck here all mempool
+  // processing would stall. Stop waiting once initialization ends or on timeout.
   public async waitForSyncing (txId: string, addressStringArray: string[]): Promise<void> {
     if (!this.initializing) return
     console.log(`${this.CHRONIK_MSG_PREFIX}: Waiting unblocking addresses for ${txId}`)
+    const deadline = Date.now() + CHRONIK_SYNCING_WAIT_TIMEOUT_MS
     while (true) {
       const addresses = await fetchAddressesArray(addressStringArray)
       if (addresses.every(a => !a.syncing)) {
         console.log(`${this.CHRONIK_MSG_PREFIX}: Finished unblocking addresses for ${txId}`)
+        return
+      }
+      if (!this.initializing) {
+        console.log(`${this.CHRONIK_MSG_PREFIX}: Initialization finished, no longer waiting on addresses for ${txId}`)
+        return
+      }
+      if (Date.now() >= deadline) {
+        const stillSyncing = addresses.filter(a => a.syncing).map(a => a.address)
+        console.warn(
+          `${this.CHRONIK_MSG_PREFIX}: Gave up waiting after ${CHRONIK_SYNCING_WAIT_TIMEOUT_MS / 1000}s ` +
+          `for addresses still marked syncing for ${txId}: ${stillSyncing.join(', ')}`
+        )
         return
       }
       await new Promise(resolve => setTimeout(resolve, CHRONIK_INITIALIZATION_DELAY))
@@ -795,8 +965,8 @@ export class ChronikBlockchainClient {
 
   private async fetchTxWithRetry (
     txid: string,
-    tries = CHRONIK_TRIES,
-    delayMs = CHRONIK_RETRY_DELAY_MS
+    tries = CHRONIK_HTTP_MAX_TRIES,
+    delayMs = CHRONIK_HTTP_BASE_DELAY_MS
   ): Promise<Tx> {
     return await this.chronikCallWithRetry(
       `tx ${txid}`,
@@ -823,6 +993,12 @@ export class ChronikBlockchainClient {
         }
       } else if (msg.msgType === 'TX_CONFIRMED') {
         if (this.isAlreadyBeingProcessed(msg.txid, true)) return
+
+        while (this.confirmedTxsBeingProcessed >= MAX_CONFIRMED_TXS_TO_PROCESS_AT_A_TIME) {
+          await new Promise(resolve => setTimeout(resolve, CONFIRMED_TX_PROCESS_DELAY))
+        }
+
+        this.confirmedTxsBeingProcessed += 1
         try {
           const transaction = await this.fetchTxWithRetry(msg.txid)
           const addressesWithTransactions = await this.getAddressesForTransaction(transaction)
@@ -843,6 +1019,8 @@ export class ChronikBlockchainClient {
             const { [msg.txid]: _, ...rest } = this.lastProcessedMessages.confirmed
             this.lastProcessedMessages.confirmed = rest
           }
+        } finally {
+          this.confirmedTxsBeingProcessed = Math.max(0, this.confirmedTxsBeingProcessed - 1)
         }
       } else if (msg.msgType === 'TX_ADDED_TO_MEMPOOL') {
         if (this.isAlreadyBeingProcessed(msg.txid, false)) return
@@ -1033,8 +1211,9 @@ export class ChronikBlockchainClient {
   private async commitTransactionsBatch (
     commitTuples: Array<{ row: Prisma.TransactionUncheckedCreateInput, raw: Tx, addressString: string }>,
     productionAddressesIds: string[],
-    runTriggers: boolean
-  ): Promise<void> {
+    runTriggers: boolean,
+    reconcileClientPayments = false
+  ): Promise<string[]> {
     const rows = commitTuples.map(p => p.row)
     const rowsToUpsert = await filterRowsNeedingCreateMany(rows)
     const syncResult = await createManyTransactionsForSync(rowsToUpsert)
@@ -1042,6 +1221,47 @@ export class ChronikBlockchainClient {
       `${this.CHRONIK_MSG_PREFIX} committed — created=${syncResult.insertedCount}/` +
       `${commitTuples.length}`
     )
+
+    // Addresses whose cached payments/balance are now stale.
+    const addressStringById = new Map(commitTuples.map(t => [t.row.addressId, t.addressString]))
+    const changedAddresses = [...new Set([
+      ...syncResult.inserted.map(t => t.addressId),
+      ...syncResult.updatedAddressIds
+    ])]
+      .map(id => addressStringById.get(id))
+      .filter((a): a is string => a !== undefined)
+
+    // Link prices batch by batch instead of only at the end of the sync job, so
+    // an interrupted sync (restart, deploy) doesn't leave everything unpriced.
+    // A failure here is not fatal: connectAllTransactionsToPrices retries later.
+    let linkedAddresses: string[] = []
+    if (syncResult.inserted.length > 0) {
+      try {
+        const linkedIds = new Set(await connectTransactionsListToPrices(
+          syncResult.inserted.map(t => ({ ...t, address: { networkId: this.networkId } })),
+          { skipUnlink: true }
+        ))
+        linkedAddresses = syncResult.inserted
+          .filter(t => linkedIds.has(t.id))
+          .map(t => addressStringById.get(t.addressId))
+          .filter((a): a is string => a !== undefined)
+      } catch (err: any) {
+        console.error(`${this.CHRONIK_MSG_PREFIX}: Failed to link prices for ${syncResult.inserted.length} synced txs: ${err.message as string}`)
+      }
+    }
+
+    // The bulk path doesn't update cached payments, so drop the caches of addresses
+    // with newly priced or updated txs now instead of waiting for the end of the
+    // sync, which an interrupted sync never reaches (and the next sync won't see
+    // these txs as changed again). Txs left unpriced are invalidated by
+    // connectAllTransactionsToPrices once it links them.
+    const updatedAddresses = syncResult.updatedAddressIds
+      .map(id => addressStringById.get(id))
+      .filter((a): a is string => a !== undefined)
+    const addressesToInvalidate = [...new Set([...linkedAddresses, ...updatedAddresses])]
+    if (addressesToInvalidate.length > 0) {
+      await invalidateCachesForAddresses(addressesToInvalidate)
+    }
 
     const createdForProd = syncResult.inserted.filter(t =>
       productionAddressesIds.includes(t.addressId)
@@ -1072,6 +1292,10 @@ export class ChronikBlockchainClient {
         await executeTriggersBatch(triggerBatch, this.networkId)
       }
       triggerBatch.length = 0
+    }
+
+    if (reconcileClientPayments) {
+      await this.reconcileClientPaymentsForBatch(commitTuples)
     }
 
     // Get the latest timestamp of all committed transactions (including pre-existent) for each address.
@@ -1111,26 +1335,71 @@ export class ChronikBlockchainClient {
         }
       }
     }
+    return changedAddresses
   }
 
-  public async syncAddresses (addresses: Address[], runTriggers = false): Promise<SyncAndSubscriptionReturn> {
+  // Applies the live WS handlers' client payment rules to synced txs, whose
+  // messages were missed: a confirmed tx sets its client payment to CONFIRMED,
+  // an unconfirmed one to ADDED_TO_MEMPOOL. Covers every tx in the batch, not
+  // only new rows, so a tx first seen before a disconnect and confirmed during
+  // it is reconciled too. A failure is logged and doesn't fail the batch.
+  private async reconcileClientPaymentsForBatch (
+    commitTuples: Array<{ row: Prisma.TransactionUncheckedCreateInput, addressString: string }>
+  ): Promise<void> {
+    const zero = new Prisma.Decimal(0)
+    for (const { row, addressString } of commitTuples) {
+      // Same filter as getAddressesForTransaction in the live handlers.
+      if (zero.equals(row.amount as Prisma.Decimal)) continue
+      const opReturn = typeof row.opReturn === 'string' ? row.opReturn : undefined
+      const status: ClientPaymentStatus = row.confirmed === true ? 'CONFIRMED' : 'ADDED_TO_MEMPOOL'
+      try {
+        await this.handleUpdateClientPaymentStatus(row.amount, opReturn, status, addressString)
+      } catch (err: any) {
+        console.error(`${this.CHRONIK_MSG_PREFIX}: Failed to reconcile client payment for ${row.hash} (${addressString}): ${err.message as string}`)
+      }
+    }
+  }
+
+  // reconcileClientPayments: also update client payment statuses as the live WS
+  // handlers would (used by the post-reconnect backfill).
+  public async syncAddresses (addresses: Address[], runTriggers = false, reconcileClientPayments = false, progress?: SyncProgressTracker): Promise<SyncAndSubscriptionReturn> {
     const failedAddressesWithErrors: KeyValueT<string> = {}
     const successfulAddressesWithCount: KeyValueT<number> = {}
     const productionAddressesIds = productionAddresses.filter(a => a.networkId === this.networkId).map(a => a.id)
 
+    progress?.startNetwork(this.networkSlug, addresses.length)
     if (addresses.length === 0) {
-      return { failedAddressesWithErrors, successfulAddressesWithCount }
+      progress?.finishNetwork(this.networkSlug)
+      return { failedAddressesWithErrors, successfulAddressesWithCount, changedAddresses: [] }
     }
 
     console.log(`${this.CHRONIK_MSG_PREFIX} Syncing ${addresses.length} addresses...`)
     console.time(`${this.CHRONIK_MSG_PREFIX} syncAddresses`)
     await setSyncingBatch(addresses.map(a => a.address), true)
+    // Addresses whose `syncing` flag this run has cleared; the rest are cleared in
+    // the finally below so a failed sync doesn't leave them flagged indefinitely.
+    const releasedAddresses = new Set<string>()
 
     const perAddrCount = new Map<string, number>()
     addresses.forEach(a => perAddrCount.set(a.id, 0))
 
     interface RowWithRaw { row: Prisma.TransactionUncheckedCreateInput, raw: Tx, addressString: string }
     let toCommit: RowWithRaw[] = []
+    const changedAddresses = new Set<string>()
+    // A commit that throws may have persisted some rows (inserts and update
+    // groups commit separately, and follow-up work runs after both), so which
+    // addresses changed is then unknown.
+    let changedAddressesUnknown = false
+    const commit = async (tuples: RowWithRaw[]): Promise<void> => {
+      try {
+        const changed = await this.commitTransactionsBatch(tuples, productionAddressesIds, runTriggers, reconcileClientPayments)
+        changed.forEach(a => changedAddresses.add(a))
+        progress?.txsCommitted(this.networkSlug, tuples.length)
+      } catch (err) {
+        changedAddressesUnknown = true
+        throw err
+      }
+    }
 
     try {
       const pfx = `${this.CHRONIK_MSG_PREFIX}[PARALLEL FETCHING]`
@@ -1140,17 +1409,15 @@ export class ChronikBlockchainClient {
         if (batch.phase === 'addresses-synced') {
           // marcador de slice => desmarca syncing
           await setSyncingBatch(batch.addressesSynced, false)
+          batch.addressesSynced.forEach(a => releasedAddresses.add(a))
+          progress?.addressesDone(this.networkSlug, batch.addressesSynced.length)
           continue
         }
 
         if (batch.phase === 'drain-complete') {
           if (toCommit.length > 0) {
             const remainder = toCommit.splice(0)
-            await this.commitTransactionsBatch(
-              remainder,
-              productionAddressesIds,
-              runTriggers
-            )
+            await commit(remainder)
             remainder.length = 0
           }
           continue
@@ -1178,7 +1445,7 @@ export class ChronikBlockchainClient {
 
           if (toCommit.length >= DB_COMMIT_BATCH_SIZE) {
             const commitPairs = toCommit.splice(0, DB_COMMIT_BATCH_SIZE)
-            await this.commitTransactionsBatch(commitPairs, productionAddressesIds, runTriggers)
+            await commit(commitPairs)
             // Clear commitPairs
             commitPairs.length = 0
           }
@@ -1196,7 +1463,7 @@ export class ChronikBlockchainClient {
 
       // final DB flush (se sobrou menos que DB_COMMIT_BATCH_SIZE)
       if (toCommit.length > 0) {
-        await this.commitTransactionsBatch(toCommit, productionAddressesIds, runTriggers)
+        await commit(toCommit)
         toCommit = []
       }
 
@@ -1211,20 +1478,40 @@ export class ChronikBlockchainClient {
           failedAddressesWithErrors[a.address] = err.stack ?? String(err)
         }
       })
+    } finally {
+      const unreleased = addresses.map(a => a.address).filter(a => !releasedAddresses.has(a))
+      if (unreleased.length > 0) {
+        try {
+          await setSyncingBatch(unreleased, false)
+        } catch (err: any) {
+          console.error(`${this.CHRONIK_MSG_PREFIX}: Failed to clear syncing flag for ${unreleased.length} addresses: ${err.message as string}`)
+        }
+      }
     }
+
+    progress?.addressesFailed(this.networkSlug, failedAddressesWithErrors)
+    progress?.finishNetwork(this.networkSlug)
 
     const failed = Object.keys(failedAddressesWithErrors)
     const total = Object.values(successfulAddressesWithCount).reduce((p, c) => p + c, 0)
     console.log(`${this.CHRONIK_MSG_PREFIX} Finished syncing ${total} txs for ${addresses.length} addresses with ${failed.length} errors.`)
     console.timeEnd(`${this.CHRONIK_MSG_PREFIX} syncAddresses`)
 
-    return { failedAddressesWithErrors, successfulAddressesWithCount }
+    return {
+      failedAddressesWithErrors,
+      successfulAddressesWithCount,
+      changedAddresses: changedAddressesUnknown ? undefined : [...changedAddresses]
+    }
   }
 
-  public async syncMissedTransactions (): Promise<void> {
+  /**
+   * Returns the addresses whose txs changed (new or updated), or undefined if
+   * the sync failed in a way that leaves that unknown.
+   */
+  public async syncMissedTransactions (progress?: SyncProgressTracker): Promise<string[] | undefined> {
     const addresses = await fetchAllAddressesForNetworkId(this.networkId)
     try {
-      const { failedAddressesWithErrors, successfulAddressesWithCount } = await this.syncAddresses(addresses, true)
+      const { failedAddressesWithErrors, successfulAddressesWithCount, changedAddresses } = await this.syncAddresses(addresses, true, false, progress)
       Object.keys(failedAddressesWithErrors).forEach((addr) => {
         console.error(`${this.CHRONIK_MSG_PREFIX}: When syncing missing addresses for address ${addr} encountered error: ${failedAddressesWithErrors[addr]}`)
       })
@@ -1234,8 +1521,10 @@ export class ChronikBlockchainClient {
           console.log(`${this.CHRONIK_MSG_PREFIX}:> ${addr} — ${successfulAddressesWithCount[addr]}.`)
         }
       })
+      return changedAddresses
     } catch (err: any) {
       console.error(`${this.CHRONIK_MSG_PREFIX}: ERROR: (skipping anyway) initial missing transactions sync failed: ${err.message as string} ${err.stack as string}`)
+      return undefined
     }
   }
 
@@ -1415,16 +1704,22 @@ class MultiBlockchainClient {
   public async syncAddresses (addresses: Address[], runTriggers = false): Promise<SyncAndSubscriptionReturn> {
     let failedAddressesWithErrors: KeyValueT<string> = {}
     let successfulAddressesWithCount: KeyValueT<number> = {}
+    let changedAddresses: string[] | undefined = []
 
     for (const networkSlug of Object.keys(this.clients)) {
       const thisNetworkAddresses = addresses.filter(a => a.networkId === NETWORK_IDS_FROM_SLUGS[networkSlug])
       const ret = await this.clients[networkSlug as MainNetworkSlugsType].syncAddresses(thisNetworkAddresses, runTriggers)
       failedAddressesWithErrors = { ...failedAddressesWithErrors, ...ret.failedAddressesWithErrors }
       successfulAddressesWithCount = { ...successfulAddressesWithCount, ...ret.successfulAddressesWithCount }
+      // Unknown for one network means unknown overall.
+      changedAddresses = (changedAddresses === undefined || ret.changedAddresses === undefined)
+        ? undefined
+        : [...changedAddresses, ...ret.changedAddresses]
     }
     return {
       failedAddressesWithErrors,
-      successfulAddressesWithCount
+      successfulAddressesWithCount,
+      changedAddresses
     }
   }
 
@@ -1441,22 +1736,49 @@ class MultiBlockchainClient {
     return await this.clients[networkSlug as MainNetworkSlugsType].getBalance(address)
   }
 
-  public async syncMissedTransactions (): Promise<void> {
+  /**
+   * Returns the addresses whose txs changed during the sync, or undefined if
+   * that is unknown for any network (callers should then assume all changed).
+   */
+  public async syncMissedTransactions (progress?: SyncProgressTracker): Promise<string[] | undefined> {
     await this.waitForStart()
-    await this.clients.bitcoincash.syncMissedTransactions()
-    await this.clients.ecash.syncMissedTransactions()
+    const bch = await this.clients.bitcoincash.syncMissedTransactions(progress)
+    const xec = await this.clients.ecash.syncMissedTransactions(progress)
+    if (bch === undefined || xec === undefined) return undefined
+    return [...bch, ...xec]
   }
 
   public async syncAndSubscribeAddresses (addresses: Address[]): Promise<SyncAndSubscriptionReturn> {
     await this.subscribeAddresses(addresses)
-    return await this.syncAddresses(addresses)
+    const result = await this.syncAddresses(addresses)
+    await this.finalizeOnDemandSync(addresses)
+    return result
+  }
+
+  // syncAddresses commits through the bulk path, which defers price linking and
+  // cache updates to the sync job. On-demand syncs (new paybutton/address, client
+  // payment) run outside that job, so link prices and drop stale caches here —
+  // otherwise the synced txs stay unpriced and missing from payments until the
+  // next restart, and a cache rebuilt mid-sync stays partial.
+  private async finalizeOnDemandSync (addresses: Address[]): Promise<void> {
+    if (addresses.length === 0) return
+    try {
+      await connectTransactionsToPricesForAddresses(addresses.map(a => a.id))
+    } catch (err: any) {
+      console.error(`[CHRONIK]: Failed to link prices after syncing ${addresses.length} addresses: ${err.message as string}`)
+    }
+    try {
+      await CacheSet.addressesSynced(addresses.map(a => a.address))
+    } catch (err: any) {
+      console.error(`[CHRONIK]: Failed to invalidate caches after syncing ${addresses.length} addresses: ${err.message as string}`)
+    }
   }
 
   public async destroy (): Promise<void> {
     await Promise.all(
       Object.values(this.clients).map(async (c) => {
         try {
-          c.chronikWSEndpoint.close()
+          c.closeWs()
           c.wsEndpoint.close()
         } catch (err: any) {
           console.error(`Failed to close connections for client: ${err.message as string}`)

@@ -9,9 +9,12 @@ import {
   multiBlockchainClient
 } from '../../services/chronikService'
 import { Address, Prisma } from '@prisma/client'
-import { fetchAddressesArray } from '../../services/addressService'
-import { fetchUnconfirmedTransactions, deleteTransactions, upsertTransaction } from '../../services/transactionService'
+import { fetchAddressesArray, setSyncingBatch } from '../../services/addressService'
+import { CHRONIK_SYNCING_WAIT_TIMEOUT_MS } from '../../constants/index'
+import { fetchUnconfirmedTransactions, deleteTransactions, upsertTransaction, connectTransactionsToPricesForAddresses, connectTransactionsListToPrices, createManyTransactionsForSync, invalidateCachesForAddresses } from '../../services/transactionService'
+import prisma from '../../prisma-local/clientInstance'
 import { executeAddressTriggers } from '../../services/triggerService'
+import { CacheSet } from '../../redis/index'
 
 process.env.WS_AUTH_KEY = 'test-auth-key'
 
@@ -63,7 +66,8 @@ jest.mock('../../services/transactionService', () => ({
   createManyTransactions: jest.fn(),
   createManyTransactionsForSync: jest.fn(async () => ({
     insertedCount: 0,
-    inserted: []
+    inserted: [],
+    updatedAddressIds: []
   })),
   filterRowsNeedingCreateMany: jest.fn(async (rows: unknown[]) => rows),
   deleteTransactions: jest.fn(),
@@ -71,7 +75,16 @@ jest.mock('../../services/transactionService', () => ({
   upsertTransaction: jest.fn(),
   getSimplifiedTransactions: jest.fn(),
   getSimplifiedTrasaction: jest.fn(),
-  connectAllTransactionsToPrices: jest.fn()
+  connectAllTransactionsToPrices: jest.fn(),
+  connectTransactionsToPricesForAddresses: jest.fn(),
+  connectTransactionsListToPrices: jest.fn(),
+  invalidateCachesForAddresses: jest.fn()
+}))
+
+jest.mock('../../redis/index', () => ({
+  CacheSet: {
+    addressesSynced: jest.fn()
+  }
 }))
 
 jest.mock('../../services/priceService', () => ({
@@ -1145,6 +1158,53 @@ describe('MultiBlockchainClient method coverage', () => {
     expect(result).toHaveProperty('successfulAddressesWithCount')
   })
 
+  it('Should link prices and invalidate caches after an on-demand sync', async () => {
+    const validAddress = fromHash160('ecash', 'p2pkh', 'c5d2460186f7233c927e7db2dcc703c0e500b653')
+    const mockAddresses = [
+      { id: 'addr-1', address: validAddress, networkId: 1, syncing: false, createdAt: new Date(), updatedAt: new Date(), lastSynced: null }
+    ]
+    const linkPrices = connectTransactionsToPricesForAddresses as jest.Mock
+    const invalidate = CacheSet.addressesSynced as jest.Mock
+    const order: string[] = []
+    linkPrices.mockReset().mockImplementation(async () => { order.push('prices') })
+    invalidate.mockReset().mockImplementation(async () => { order.push('cache') })
+    jest.spyOn(multiBlockchainClient, 'subscribeAddresses').mockResolvedValue()
+    jest.spyOn(multiBlockchainClient, 'syncAddresses').mockImplementation(async () => {
+      order.push('sync')
+      return { failedAddressesWithErrors: {}, successfulAddressesWithCount: { [validAddress]: 3 } }
+    })
+
+    await multiBlockchainClient.syncAndSubscribeAddresses(mockAddresses)
+
+    expect(linkPrices).toHaveBeenCalledWith(['addr-1'])
+    expect(invalidate).toHaveBeenCalledWith([validAddress])
+    expect(order).toEqual(['sync', 'prices', 'cache'])
+  })
+
+  it('Should still invalidate caches and return the sync result if price linking fails', async () => {
+    const validAddress = fromHash160('ecash', 'p2pkh', 'c5d2460186f7233c927e7db2dcc703c0e500b653')
+    const mockAddresses = [
+      { id: 'addr-1', address: validAddress, networkId: 1, syncing: false, createdAt: new Date(), updatedAt: new Date(), lastSynced: null }
+    ]
+    const linkPrices = connectTransactionsToPricesForAddresses as jest.Mock
+    const invalidate = CacheSet.addressesSynced as jest.Mock
+    linkPrices.mockReset().mockRejectedValue(new Error('price API down'))
+    invalidate.mockReset().mockResolvedValue(undefined)
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
+    jest.spyOn(multiBlockchainClient, 'subscribeAddresses').mockResolvedValue()
+    jest.spyOn(multiBlockchainClient, 'syncAddresses').mockResolvedValue({
+      failedAddressesWithErrors: {},
+      successfulAddressesWithCount: { [validAddress]: 3 }
+    })
+
+    const result = await multiBlockchainClient.syncAndSubscribeAddresses(mockAddresses)
+
+    expect(result.successfulAddressesWithCount[validAddress]).toBe(3)
+    expect(invalidate).toHaveBeenCalledWith([validAddress])
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('price API down'))
+    errorSpy.mockRestore()
+  })
+
   it('Should get transaction details for specific network', async () => {
     // Mock the method
     const mockDetails = {
@@ -1552,5 +1612,527 @@ describe('WS onMessage matrix (no re-mocks)', () => {
     await client.processWsMessage({ type: 'Error', msg: { code: 42, reason: 'nope' } } as any)
     expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('[CHRONIK — ecash]: [Error]'))
     logSpy.mockRestore()
+  })
+})
+
+describe('chronik WebSocket reconnection', () => {
+  const WS_BASE_DELAY_MS = 5000
+  const subscribedAddresses = ['ecash:qqkv9wr69ry2p9l53lxp635va4h86wv435995w8p2h']
+
+  let client: any
+  let endpoints: any[]
+  let configs: any[]
+
+  const mkEndpoint = (): any => ({
+    waitForOpen: jest.fn(async () => {}),
+    subscribeToBlocks: jest.fn(),
+    subscribeToAddress: jest.fn(),
+    close: jest.fn(),
+    subs: { scripts: [] }
+  })
+
+  beforeEach(async () => {
+    process.env.WS_AUTH_KEY = 'test-auth-key'
+    client = new ChronikBlockchainClient('ecash')
+    await new Promise(resolve => setImmediate(resolve)) // let the async ctor finish
+
+    endpoints = []
+    configs = []
+    client.chronik = {
+      ws: jest.fn((config: any) => {
+        configs.push(config)
+        const endpoint = mkEndpoint()
+        endpoints.push(endpoint)
+        return endpoint
+      })
+    }
+    jest.spyOn(client, 'getSubscribedAddresses').mockReturnValue(subscribedAddresses)
+    client.openWs()
+    await Promise.resolve()
+    jest.useFakeTimers()
+  })
+
+  afterEach(() => {
+    jest.useRealTimers()
+  })
+
+  it('opens a new endpoint with the previous subscriptions when the socket ends', async () => {
+    configs[0].onEnd({ type: 'close' })
+    await jest.advanceTimersByTimeAsync(WS_BASE_DELAY_MS)
+
+    expect(client.chronik.ws).toHaveBeenCalledTimes(2)
+    const newEndpoint = endpoints[1]
+    expect(client.chronikWSEndpoint).toBe(newEndpoint)
+    expect(newEndpoint.subscribeToBlocks).toHaveBeenCalled()
+    expect(newEndpoint.subscribeToAddress).toHaveBeenCalledWith(subscribedAddresses[0])
+    expect(newEndpoint.waitForOpen).toHaveBeenCalled()
+  })
+
+  it('keeps reconnecting on every subsequent end', async () => {
+    configs[0].onEnd({ type: 'close' })
+    await jest.advanceTimersByTimeAsync(WS_BASE_DELAY_MS)
+    configs[1].onEnd({ type: 'close' })
+    await jest.advanceTimersByTimeAsync(WS_BASE_DELAY_MS)
+
+    expect(client.chronik.ws).toHaveBeenCalledTimes(3)
+  })
+
+  it('ignores ends from endpoints that were already replaced', async () => {
+    configs[0].onEnd({ type: 'close' })
+    await jest.advanceTimersByTimeAsync(WS_BASE_DELAY_MS)
+    configs[0].onEnd({ type: 'close' })
+    await jest.advanceTimersByTimeAsync(WS_BASE_DELAY_MS)
+
+    expect(client.chronik.ws).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not reconnect after closeWs (shutdown)', async () => {
+    client.closeWs()
+    expect(endpoints[0].close).toHaveBeenCalled()
+    configs[0].onEnd({ type: 'close' })
+    await jest.advanceTimersByTimeAsync(WS_BASE_DELAY_MS * 10)
+
+    expect(client.chronik.ws).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps retrying the connection instead of giving up after a fixed number of attempts', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+    const endpoint = mkEndpoint()
+    let failures = 0
+    endpoint.waitForOpen.mockImplementation(async () => {
+      if (failures < 15) {
+        failures += 1
+        throw new Error('Error connecting to known Chronik websockets')
+      }
+    })
+    const generation = client.wsGeneration
+    const done = client.connectWsWithRetry(endpoint, generation)
+    await jest.advanceTimersByTimeAsync(60000 * 16)
+    await done
+
+    expect(endpoint.waitForOpen).toHaveBeenCalledTimes(16)
+  })
+
+  it('logs the close code, reason and whether the close was clean', async () => {
+    const log = jest.spyOn(console, 'log').mockImplementation(() => {})
+    configs[0].onEnd({ type: 'close', code: 1006, reason: '', wasClean: false })
+
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('code: 1006, reason: (none), clean: false'))
+    log.mockRestore()
+  })
+
+  describe('post-reconnect backfill', () => {
+    const mockedFetchAddresses = fetchAddressesArray as jest.Mock
+
+    it('backfills on a reconnect but not on the first connection', async () => {
+      const backfill = jest.spyOn(client, 'backfillAfterReconnect').mockResolvedValue(undefined)
+      client.wsHasConnected = false
+
+      await client.connectWsWithRetry(mkEndpoint(), client.wsGeneration)
+      expect(backfill).not.toHaveBeenCalled()
+
+      configs[0].onEnd({ type: 'close' })
+      await jest.advanceTimersByTimeAsync(WS_BASE_DELAY_MS)
+      expect(backfill).toHaveBeenCalledTimes(1)
+    })
+
+    it('syncs the subscribed addresses with triggers and client payment reconciliation enabled', async () => {
+      const addresses = [{ address: subscribedAddresses[0] }]
+      mockedFetchAddresses.mockResolvedValue(addresses as any)
+      const sync = jest.spyOn(client, 'syncAddresses').mockResolvedValue({ failedAddressesWithErrors: {}, successfulAddressesWithCount: {} })
+
+      await client.backfillAfterReconnect()
+
+      expect(fetchAddressesArray).toHaveBeenCalledWith(subscribedAddresses)
+      expect(sync).toHaveBeenCalledWith(addresses, true, true)
+    })
+
+    it('runs one backfill at a time and coalesces reconnects during a run into one more', async () => {
+      mockedFetchAddresses.mockResolvedValue([] as any)
+      let release!: () => void
+      const sync = jest.spyOn(client, 'syncAddresses')
+        .mockImplementationOnce(async () => await new Promise(resolve => { release = () => resolve({ failedAddressesWithErrors: {}, successfulAddressesWithCount: {} }) }))
+        .mockResolvedValue({ failedAddressesWithErrors: {}, successfulAddressesWithCount: {} })
+
+      const first = client.backfillAfterReconnect()
+      await jest.advanceTimersByTimeAsync(0)
+      await client.backfillAfterReconnect()
+      await client.backfillAfterReconnect()
+      expect(sync).toHaveBeenCalledTimes(1)
+
+      release()
+      await first
+      expect(sync).toHaveBeenCalledTimes(2)
+    })
+
+    it('does not throw when the sync fails', async () => {
+      jest.spyOn(console, 'error').mockImplementation(() => {})
+      mockedFetchAddresses.mockRejectedValue(new Error('db down'))
+
+      await expect(client.backfillAfterReconnect()).resolves.toBeUndefined()
+    })
+  })
+})
+
+describe('commitTransactionsBatch client payment reconciliation', () => {
+  const tuple = (hash: string, amount: number, confirmed: boolean, opReturn = '{"paymentId":"pid"}'): any => ({
+    row: { hash, addressId: 'addr-1', timestamp: 1700000000, amount: new Prisma.Decimal(amount), confirmed, opReturn },
+    raw: {},
+    addressString: 'ecash:addr-1'
+  })
+
+  let client: any
+  let update: jest.SpyInstance
+
+  beforeEach(() => {
+    process.env.WS_AUTH_KEY = 'test-auth-key'
+    ;(createManyTransactionsForSync as jest.Mock).mockResolvedValueOnce({ insertedCount: 0, inserted: [], updatedAddressIds: [] })
+    jest.spyOn(prisma.address, 'findMany').mockResolvedValue([] as any)
+    jest.spyOn(console, 'log').mockImplementation(() => {})
+    client = new ChronikBlockchainClient('ecash')
+    update = jest.spyOn(client, 'handleUpdateClientPaymentStatus').mockResolvedValue(undefined)
+  })
+
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  it('sets CONFIRMED for confirmed txs and ADDED_TO_MEMPOOL for unconfirmed ones, as the live handlers do', async () => {
+    const confirmed = tuple('hash-1', 5, true)
+    const unconfirmed = tuple('hash-2', 7, false)
+
+    await client.commitTransactionsBatch([confirmed, unconfirmed], [], false, true)
+
+    expect(update).toHaveBeenCalledWith(confirmed.row.amount, confirmed.row.opReturn, 'CONFIRMED', 'ecash:addr-1')
+    expect(update).toHaveBeenCalledWith(unconfirmed.row.amount, unconfirmed.row.opReturn, 'ADDED_TO_MEMPOOL', 'ecash:addr-1')
+  })
+
+  it('reconciles txs that already existed, not only newly inserted ones', async () => {
+    await client.commitTransactionsBatch([tuple('hash-1', 5, true)], [], false, true)
+
+    expect(update).toHaveBeenCalledTimes(1)
+  })
+
+  it('skips zero-amount txs, like the live handlers', async () => {
+    await client.commitTransactionsBatch([tuple('hash-1', 0, true)], [], false, true)
+
+    expect(update).not.toHaveBeenCalled()
+  })
+
+  it('does nothing unless asked to', async () => {
+    await client.commitTransactionsBatch([tuple('hash-1', 5, true)], [], false)
+
+    expect(update).not.toHaveBeenCalled()
+  })
+
+  it('keeps going and does not fail the batch when one update fails', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+    update.mockRejectedValueOnce(new Error('db down'))
+
+    await expect(client.commitTransactionsBatch([tuple('hash-1', 5, true), tuple('hash-2', 6, false)], [], false, true)).resolves.toBeDefined()
+    expect(update).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('commitTransactionsBatch price linking', () => {
+  const inserted = [{
+    id: 'tx-1',
+    hash: 'hash-1',
+    addressId: 'addr-1',
+    amount: new Prisma.Decimal(1),
+    timestamp: 1700000000,
+    confirmed: true
+  }]
+  const commitTuples = [{
+    row: { hash: 'hash-1', addressId: 'addr-1', timestamp: 1700000000, amount: 1 },
+    raw: {},
+    addressString: 'ecash:addr-1'
+  }]
+
+  beforeEach(() => {
+    process.env.WS_AUTH_KEY = 'test-auth-key'
+    ;(createManyTransactionsForSync as jest.Mock).mockResolvedValueOnce({ insertedCount: 1, inserted, updatedAddressIds: [] })
+    jest.spyOn(prisma.address, 'findMany').mockResolvedValue([] as any)
+    jest.spyOn(console, 'log').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  it('links prices for the txs it just inserted, with the client network', async () => {
+    const link = (connectTransactionsListToPrices as jest.Mock).mockReset().mockResolvedValue(['tx-1'])
+    const client = new ChronikBlockchainClient('ecash')
+
+    await (client as any).commitTransactionsBatch(commitTuples, [], false)
+
+    expect(link).toHaveBeenCalledWith(
+      [{ ...inserted[0], address: { networkId: 1 } }],
+      { skipUnlink: true }
+    )
+  })
+
+  it('invalidates the caches of addresses whose new txs got linked', async () => {
+    ;(connectTransactionsListToPrices as jest.Mock).mockReset().mockResolvedValue(['tx-1'])
+    const invalidate = (invalidateCachesForAddresses as jest.Mock).mockReset()
+    const client = new ChronikBlockchainClient('ecash')
+
+    await (client as any).commitTransactionsBatch(commitTuples, [], false)
+
+    expect(invalidate).toHaveBeenCalledWith(['ecash:addr-1'])
+  })
+
+  it('does not invalidate caches when no new tx could be linked', async () => {
+    ;(connectTransactionsListToPrices as jest.Mock).mockReset().mockResolvedValue([])
+    const invalidate = (invalidateCachesForAddresses as jest.Mock).mockReset()
+    const client = new ChronikBlockchainClient('ecash')
+
+    await (client as any).commitTransactionsBatch(commitTuples, [], false)
+
+    expect(invalidate).not.toHaveBeenCalled()
+  })
+
+  it('still commits the batch when price linking fails', async () => {
+    ;(connectTransactionsListToPrices as jest.Mock).mockReset().mockRejectedValue(new Error('price API down'))
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
+    const client = new ChronikBlockchainClient('ecash')
+
+    await expect((client as any).commitTransactionsBatch(commitTuples, [], false)).resolves.toEqual(['ecash:addr-1'])
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('price API down'))
+  })
+})
+
+describe('changed addresses reported by the sync', () => {
+  beforeEach(() => {
+    process.env.WS_AUTH_KEY = 'test-auth-key'
+    jest.spyOn(prisma.address, 'findMany').mockResolvedValue([] as any)
+    jest.spyOn(console, 'log').mockImplementation(() => {})
+    ;(connectTransactionsListToPrices as jest.Mock).mockReset().mockResolvedValue([])
+  })
+
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  it('commitTransactionsBatch returns the addresses with inserted or updated txs', async () => {
+    ;(createManyTransactionsForSync as jest.Mock).mockResolvedValueOnce({
+      insertedCount: 1,
+      inserted: [{ id: 'tx-1', hash: 'h1', addressId: 'addr-1', amount: new Prisma.Decimal(1), timestamp: 1700000000, confirmed: true }],
+      updatedAddressIds: ['addr-2']
+    })
+    const client = new ChronikBlockchainClient('ecash')
+    const tuple = (addressId: string, hash: string): any => ({
+      row: { hash, addressId, timestamp: 1700000000, amount: 1 },
+      raw: {},
+      addressString: `ecash:${addressId}`
+    })
+
+    const changed = await (client as any).commitTransactionsBatch(
+      [tuple('addr-1', 'h1'), tuple('addr-2', 'h2'), tuple('addr-3', 'h3')],
+      [],
+      false
+    )
+
+    expect(changed.sort()).toEqual(['ecash:addr-1', 'ecash:addr-2'])
+  })
+
+  it('commitTransactionsBatch invalidates addresses with updated txs right away', async () => {
+    ;(createManyTransactionsForSync as jest.Mock).mockResolvedValueOnce({
+      insertedCount: 0,
+      inserted: [],
+      updatedAddressIds: ['addr-2']
+    })
+    const invalidate = (invalidateCachesForAddresses as jest.Mock).mockReset()
+    const client = new ChronikBlockchainClient('ecash')
+
+    await (client as any).commitTransactionsBatch(
+      [{ row: { hash: 'h2', addressId: 'addr-2', timestamp: 1700000000, amount: 1 }, raw: {}, addressString: 'ecash:addr-2' }],
+      [],
+      false
+    )
+
+    expect(invalidate).toHaveBeenCalledWith(['ecash:addr-2'])
+  })
+
+  describe('syncAddresses', () => {
+    const address = { id: 'addr-1', address: 'ecash:addr-1', networkId: 1 } as any
+    const setupSync = (): ChronikBlockchainClient => {
+      const client = new ChronikBlockchainClient('ecash')
+      jest.spyOn(client as any, 'fetchLatestTxsForAddresses').mockImplementation(async function * () {
+        yield { phase: 'tx-drain', chronikTxs: [{ tx: {}, address }], addressesSynced: [] }
+      })
+      jest.spyOn(client as any, 'getTransactionFromChronikTransaction').mockReturnValue(
+        { hash: 'h1', addressId: 'addr-1', timestamp: 1700000000, amount: 1 }
+      )
+      ;(createManyTransactionsForSync as jest.Mock).mockResolvedValueOnce({
+        insertedCount: 1,
+        inserted: [{ id: 'tx-1', hash: 'h1', addressId: 'addr-1', amount: new Prisma.Decimal(1), timestamp: 1700000000, confirmed: true }],
+        updatedAddressIds: []
+      })
+      return client
+    }
+
+    it('reports the changed addresses of a completed sync', async () => {
+      const client = setupSync()
+
+      const result = await client.syncAddresses([address])
+
+      expect(result.changedAddresses).toEqual(['ecash:addr-1'])
+    })
+
+    it('reports changed addresses as unknown when a commit fails after the DB write', async () => {
+      jest.spyOn(console, 'error').mockImplementation(() => {})
+      const client = setupSync()
+      // Runs after createManyTransactionsForSync has persisted the batch.
+      jest.spyOn(prisma.address, 'findMany').mockRejectedValue(new Error('db gone'))
+
+      const result = await client.syncAddresses([address])
+
+      expect(createManyTransactionsForSync).toHaveBeenCalled()
+      expect(result.changedAddresses).toBeUndefined()
+    })
+
+    it('syncMissedTransactions propagates an unknown scope instead of reporting no changes', async () => {
+      const client = new ChronikBlockchainClient('ecash')
+      jest.spyOn(client, 'syncAddresses').mockResolvedValue({
+        failedAddressesWithErrors: {},
+        successfulAddressesWithCount: {},
+        changedAddresses: undefined
+      })
+
+      await expect(client.syncMissedTransactions()).resolves.toBeUndefined()
+    })
+
+    it('returns no changes when there is nothing to sync', async () => {
+      const client = new ChronikBlockchainClient('ecash')
+
+      await expect(client.syncAddresses([])).resolves.toMatchObject({ changedAddresses: [] })
+    })
+  })
+
+  it('MultiBlockchainClient.syncMissedTransactions merges both networks', async () => {
+    const clients = (multiBlockchainClient as any).clients
+    jest.spyOn(multiBlockchainClient, 'waitForStart').mockResolvedValue()
+    jest.spyOn(clients.bitcoincash, 'syncMissedTransactions').mockResolvedValue(['bitcoincash:a'])
+    jest.spyOn(clients.ecash, 'syncMissedTransactions').mockResolvedValue(['ecash:b'])
+
+    await expect(multiBlockchainClient.syncMissedTransactions()).resolves.toEqual(['bitcoincash:a', 'ecash:b'])
+  })
+
+  it('MultiBlockchainClient.syncMissedTransactions is undefined when a network sync failed', async () => {
+    const clients = (multiBlockchainClient as any).clients
+    jest.spyOn(multiBlockchainClient, 'waitForStart').mockResolvedValue()
+    jest.spyOn(clients.bitcoincash, 'syncMissedTransactions').mockResolvedValue(undefined)
+    jest.spyOn(clients.ecash, 'syncMissedTransactions').mockResolvedValue(['ecash:b'])
+
+    await expect(multiBlockchainClient.syncMissedTransactions()).resolves.toBeUndefined()
+  })
+})
+
+describe('stale syncing flags', () => {
+  const ADDR = 'ecash:qqkv9wr69ry2p9l53lxp635va4h86wv435995w8p2h'
+
+  beforeEach(() => {
+    process.env.WS_AUTH_KEY = 'test-auth-key'
+    jest.spyOn(console, 'log').mockImplementation(() => {})
+    jest.spyOn(console, 'warn').mockImplementation(() => {})
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+    ;(fetchAddressesArray as jest.Mock).mockReset()
+  })
+
+  afterEach(() => {
+    jest.useRealTimers()
+    jest.restoreAllMocks()
+  })
+
+  describe('waitForSyncing', () => {
+    it('gives up after the timeout when an address stays marked syncing', async () => {
+      jest.useFakeTimers()
+      ;(fetchAddressesArray as jest.Mock).mockResolvedValue([{ address: ADDR, syncing: true }])
+      const client = new ChronikBlockchainClient('ecash')
+      client.initializing = true
+
+      let done = false
+      const p = client.waitForSyncing('tx1', [ADDR]).then(() => { done = true })
+
+      await jest.advanceTimersByTimeAsync(CHRONIK_SYNCING_WAIT_TIMEOUT_MS - 5000)
+      expect(done).toBe(false)
+      await jest.advanceTimersByTimeAsync(10000)
+      await p
+      expect(done).toBe(true)
+      expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('Gave up waiting'))
+    })
+
+    it('stops waiting once the client finishes initializing', async () => {
+      jest.useFakeTimers()
+      ;(fetchAddressesArray as jest.Mock).mockResolvedValue([{ address: ADDR, syncing: true }])
+      const client = new ChronikBlockchainClient('ecash')
+      client.initializing = true
+
+      let done = false
+      const p = client.waitForSyncing('tx1', [ADDR]).then(() => { done = true })
+      await jest.advanceTimersByTimeAsync(3000)
+      expect(done).toBe(false)
+
+      client.setInitialized()
+      await jest.advanceTimersByTimeAsync(3000)
+      await p
+      expect(done).toBe(true)
+      expect(console.warn).not.toHaveBeenCalled()
+    })
+
+    it('returns as soon as the addresses are no longer syncing', async () => {
+      ;(fetchAddressesArray as jest.Mock).mockResolvedValue([{ address: ADDR, syncing: false }])
+      const client = new ChronikBlockchainClient('ecash')
+      client.initializing = true
+
+      await expect(client.waitForSyncing('tx1', [ADDR])).resolves.toBeUndefined()
+      expect(fetchAddressesArray).toHaveBeenCalledTimes(1)
+    })
+
+    it('does not wait at all when not initializing', async () => {
+      const client = new ChronikBlockchainClient('ecash')
+      client.setInitialized()
+
+      await client.waitForSyncing('tx1', [ADDR])
+      expect(fetchAddressesArray).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('syncAddresses', () => {
+    const a1 = { id: 'addr-1', address: 'ecash:addr-1', networkId: 1 } as any
+    const a2 = { id: 'addr-2', address: 'ecash:addr-2', networkId: 1 } as any
+
+    beforeEach(() => {
+      jest.spyOn(prisma.address, 'findMany').mockResolvedValue([] as any)
+      ;(setSyncingBatch as jest.Mock).mockReset().mockResolvedValue(undefined)
+    })
+
+    it('clears the syncing flag of addresses the sync never finished when it fails', async () => {
+      const client = new ChronikBlockchainClient('ecash')
+      jest.spyOn(client as any, 'fetchLatestTxsForAddresses').mockImplementation(async function * () {
+        yield { phase: 'addresses-synced', chronikTxs: [], addressesSynced: ['ecash:addr-1'] }
+        throw new Error('chronik down')
+      })
+
+      await client.syncAddresses([a1, a2])
+
+      expect(setSyncingBatch).toHaveBeenNthCalledWith(1, ['ecash:addr-1', 'ecash:addr-2'], true)
+      expect(setSyncingBatch).toHaveBeenNthCalledWith(2, ['ecash:addr-1'], false)
+      expect(setSyncingBatch).toHaveBeenNthCalledWith(3, ['ecash:addr-2'], false)
+      expect(setSyncingBatch).toHaveBeenCalledTimes(3)
+    })
+
+    it('does not clear flags again when every address finished', async () => {
+      const client = new ChronikBlockchainClient('ecash')
+      jest.spyOn(client as any, 'fetchLatestTxsForAddresses').mockImplementation(async function * () {
+        yield { phase: 'addresses-synced', chronikTxs: [], addressesSynced: ['ecash:addr-1', 'ecash:addr-2'] }
+      })
+
+      await client.syncAddresses([a1, a2])
+
+      expect(setSyncingBatch).toHaveBeenCalledTimes(2)
+      expect(setSyncingBatch).toHaveBeenLastCalledWith(['ecash:addr-1', 'ecash:addr-2'], false)
+    })
   })
 })

@@ -5,6 +5,7 @@ export interface ResponseMessage {
   message: string
 }
 export const TX_PAGE_SIZE_LIMIT = 2000
+export const ADDRESS_TX_PAGE_SIZE_LIMIT = 500
 export const RESPONSE_MESSAGES = {
   SUCCESSFULLY_SYNCED_200: { statusCode: 200, message: 'Successfully synced.' },
   STARTED_SYNC_200: { statusCode: 200, message: 'Sync started.' },
@@ -89,6 +90,7 @@ export const RESPONSE_MESSAGES = {
   COULD_NOT_DOWNLOAD_FILE_500: { statusCode: 500, message: 'Failed to download file.' },
   INVALID_DATA_JSON_WITH_VARIABLES_400: (variables: string[]) => { return { statusCode: 400, message: `Data is not valid. Make sure that ${variables.join(', ')} are not inside quotes.` } },
   PAGE_SIZE_LIMIT_EXCEEDED_400: { statusCode: 400, message: `Page size limit should be at most ${TX_PAGE_SIZE_LIMIT}.` },
+  ADDRESS_PAGE_SIZE_LIMIT_EXCEEDED_400: { statusCode: 400, message: `Page size limit should be at most ${ADDRESS_TX_PAGE_SIZE_LIMIT}.` },
   PAGE_SIZE_AND_PAGE_SHOULD_BE_NUMBERS_400: { statusCode: 400, message: 'pageSize and page parameters should be valid integers.' },
   INVALID_OUTPUT_SCRIPT_LENGTH_500: (l: number) => { return { statusCode: 500, message: `Invalid outputScript length ${l}` } },
   FAILED_TO_PARSE_TX_OP_RETURN_500: { statusCode: 500, message: 'Failed to parse OP_RETURN data in Tx.' },
@@ -168,6 +170,9 @@ export const HUMAN_READABLE_DATE_FORMAT = 'YYYY-MM-DD'
 export const PRICE_API_DATE_FORMAT = 'YYYY-MM-DD'
 export const PRICE_API_TIMEOUT = 40 * 1000 // 40 seconds
 export const PRICE_API_MAX_RETRIES = 1
+// When backfilling missing price days, up to this many days are fetched one by one;
+// more than this uses a single bulk request instead.
+export const PRICE_BACKFILL_PER_DAY_FETCH_LIMIT = 5
 
 export const SYNC_TXS_JOBS_MAX_RETRIES = 3
 export const SYNC_TXS_JOBS_RETRY_DELAY = 2000
@@ -198,10 +203,27 @@ export const QUOTE_IDS: KeyValueT<number> = { USD: 1, CAD: 2 }
 
 export type BLOCKCHAIN_CLIENT_OPTIONS = 'chronik'
 
-export const UPSERT_TRANSACTION_PRICES_ON_DB_TIMEOUT = 45000
+export const UPSERT_TRANSACTION_PRICES_ON_DB_TIMEOUT = 15000
 export const DEFAULT_TX_PAGE_SIZE = 100
 
 export const PAYMENT_WEEK_KEY_FORMAT = 'YYYY:WW'
+
+// After a payment cache rebuild of an address fails, further rebuild requests
+// for it are skipped for this long instead of restarting the full read on every
+// dashboard load or new tx.
+export const CACHE_REBUILD_FAILURE_BACKOFF_MS = 10 * 60 * 1000
+// A rebuild invalidated while it was reading writes its result anyway and then
+// re-applies the txs touched since it started. The start is moved back by this
+// margin to cover clock skew between app (updatedAt) and DB (createdAt) clocks.
+export const CACHE_CATCH_UP_MARGIN_MS = 5 * 60 * 1000
+// Catch-up passes (each re-applying what changed during the previous one)
+// before giving up on an address that keeps changing.
+export const CACHE_CATCH_UP_MAX_ROUNDS = 5
+// Payment cache keys checked for existence per Redis pipeline round trip.
+export const CACHE_EXISTS_BATCH_SIZE = 1000
+// Payment cache week keys fetched per MGET. Kept smaller than the EXISTS batch
+// since each value holds a whole week of payments.
+export const CACHE_MGET_BATCH_SIZE = 200
 
 export const PRIMARY_XEC_COLOR = '#0074C2'
 export const SECONDARY_XEC_COLOR = '#FFFFFF'
@@ -270,13 +292,21 @@ export const XEC_TX_EXPLORER_URL = 'https://explorer.e.cash/tx/'
 export const BCH_TX_EXPLORER_URL = 'https://blockchair.com/bitcoin-cash/transaction/'
 
 export const MAX_MEMPOOL_TXS_TO_PROCESS_AT_A_TIME = 2
+export const MAX_CONFIRMED_TXS_TO_PROCESS_AT_A_TIME = 20
 export const CHRONIK_INITIALIZATION_DELAY = 2000
+// Longest a mempool tx handler waits at startup for its addresses' `syncing` flag
+// to clear. The flag can be left set by a sync that died, so never wait forever.
+export const CHRONIK_SYNCING_WAIT_TIMEOUT_MS = 120000
 export const MEMPOOL_PROCESS_DELAY = 100
+export const CONFIRMED_TX_PROCESS_DELAY = 100
 
-// Number of tries before failing a chronik call (min 1)
-export const CHRONIK_TRIES = 3
+export const CHRONIK_WS_MAX_DELAY_MS = 60000
+export const CHRONIK_WS_BASE_DELAY_MS = 5000
+
+// Number of tries before failing a chronik HTTP call (min 1)
+export const CHRONIK_HTTP_MAX_TRIES = 3
 // Initial delay between retries in milliseconds. This is multiplied by 2 for each retry.
-export const CHRONIK_RETRY_DELAY_MS = 1000
+export const CHRONIK_HTTP_BASE_DELAY_MS = 1000
 
 /* WIP RENAME ALL THOSE */
 // When fetching some address transactions, number of transactions to fetch at a time.
@@ -286,6 +316,10 @@ export const CHRONIK_FETCH_N_TXS_PER_PAGE = 200
 export const INITIAL_ADDRESS_SYNC_FETCH_CONCURRENTLY = 16
 export const TX_EMIT_BATCH_SIZE = 200 // for our generator, not chronik
 export const DB_COMMIT_BATCH_SIZE = 200 // tamanho dos lotes para commit no DB
+// Addresses whose startup sync takes longer than this are logged with timings.
+export const SLOW_ADDRESS_SYNC_LOG_THRESHOLD = 30_000
+// How many of the slowest addresses to list at the end of a startup sync.
+export const SLOWEST_ADDRESSES_TO_LOG = 10
 export const TX_BATCH_POLLING_DELAY = 500 // delay (ms) between polling for new batches of txs to commit to the DB
 
 export const TRIGGER_POST_CONCURRENCY = 100
@@ -296,6 +330,16 @@ export const TRIGGER_LOG_BATCH_SIZE = 200
 export const PRICES_CONNECTION_BATCH_SIZE = 1_000
 // interactive $transaction timeout in ms (for batched delete + createMany of prices)
 export const PRICES_CONNECTION_TIMEOUT = 30_000
+// Txs whose price links are replaced per DB transaction (2 links per tx). Small
+// chunks keep each transaction well under PRICES_CONNECTION_TIMEOUT and mean a
+// failure only loses that chunk, not the whole run.
+export const PRICES_CONNECTION_TX_CHUNK_SIZE = 500
+// Unpriced txs loaded into memory per page by connectAllTransactionsToPrices.
+export const UNPRICED_TXS_PAGE_SIZE = 5_000
+// How often the jobs process retries linking prices for txs that still have none.
+export const PRICE_LINKING_REPEAT_DELAY = 60 * 60 * 1000
+// Wait before retrying a sync insert whose DB transaction timed out.
+export const SYNC_INSERT_RETRY_DELAY = 2_000
 
 export const CLIENT_PAYMENT_EXPIRATION_TIME = (7) * (24 * 60 * 60 * 1000) // (number of days) * (24 * 60 * 60 * 1000)
 
