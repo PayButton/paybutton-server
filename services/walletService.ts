@@ -298,6 +298,9 @@ export async function setDefaultWallet (wallet: WalletWithAddressesWithPaybutton
 
 export async function updateWallet (walletId: string, params: UpdateWalletInput): Promise<WalletWithAddressesWithPaybuttons> {
   const wallet = await fetchWalletById(walletId)
+  if (wallet.providerUserId !== params.userId) {
+    throw new Error(RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400.message)
+  }
 
   if (wallet.userProfile === null) {
     throw new Error(RESPONSE_MESSAGES.NO_USER_PROFILE_FOUND_ON_WALLET_404.message)

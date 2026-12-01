@@ -15,8 +15,9 @@ import paymentsEndpoint from 'pages/api/payments/index'
 import currentPriceEndpoint from 'pages/api/price/[networkSlug]'
 import currentPriceForQuoteEndpoint from 'pages/api/price/[networkSlug]/[quoteSlug]'
 import triggerLogsEndpoint from 'pages/api/paybutton/triggers/logs/[id]'
-import { WalletWithAddressesWithPaybuttons, fetchWalletById, createDefaultWalletForUser } from 'services/walletService'
+import { WalletWithAddressesWithPaybuttons, fetchWalletById, fetchWalletArrayByUserId, createDefaultWalletForUser } from 'services/walletService'
 import { fetchAddressWallet } from 'services/addressesOnUserProfileService'
+import prisma from 'prisma-local/clientInstance'
 
 import {
   exampleAddresses,
@@ -551,7 +552,6 @@ describe('POST /api/wallets/', () => {
 
   it('Create a wallet with two paybuttons', async () => {
     baseRequestOptions.body = {
-      userId: 'test-u-id',
       name: 'test-wallet',
       addressIdList: [addressIdList[0], addressIdList[1]]
     }
@@ -568,9 +568,61 @@ describe('POST /api/wallets/', () => {
     void expect(countWallets()).resolves.toBe(1)
   })
 
+  it('Create the wallet for the session user', async () => {
+    baseRequestOptions.body = {
+      name: 'test-wallet-session-user',
+      addressIdList: [addressIdList[3]]
+    }
+    const res = await testEndpoint(baseRequestOptions, walletEndpoint, 'test-other-u-id')
+    const responseData = res._getJSONData()
+    expect(res.statusCode).toBe(200)
+    expect(responseData.providerUserId).toBe('test-other-u-id')
+    expect(responseData.userProfile.userId).toBe('test-other-u-id')
+  })
+
+  it('Ignore userId sent in the body', async () => {
+    const victimDefault = await createWalletForUser('test-u-id2', [], true, true)
+    baseRequestOptions.body = {
+      userId: 'test-u-id2',
+      name: 'test-wallet-body-user-id',
+      addressIdList: [],
+      isXECDefault: true,
+      isBCHDefault: true
+    }
+    const res = await testEndpoint(baseRequestOptions, walletEndpoint, 'test-other-u-id')
+    const responseData = res._getJSONData()
+    expect(res.statusCode).toBe(200)
+    expect(responseData.providerUserId).toBe('test-other-u-id')
+    expect(responseData.userProfile).toStrictEqual({
+      isXECDefault: true,
+      isBCHDefault: true,
+      userId: 'test-other-u-id'
+    })
+    // nothing was created for, or changed on, the user named in the body
+    const victimWallets = await fetchWalletArrayByUserId('test-u-id2')
+    expect(victimWallets.map(w => w.id)).toStrictEqual([victimDefault.id])
+    expect(victimWallets[0].userProfile).toStrictEqual({
+      isXECDefault: true,
+      isBCHDefault: true,
+      userId: 'test-u-id2'
+    })
+  })
+
+  it('Do not create a user profile for an unknown userId sent in the body', async () => {
+    baseRequestOptions.body = {
+      userId: 'test-inexistent-u-id',
+      name: 'test-wallet-unknown-body-user-id',
+      addressIdList: []
+    }
+    const res = await testEndpoint(baseRequestOptions, walletEndpoint)
+    const responseData = res._getJSONData()
+    expect(res.statusCode).toBe(200)
+    expect(responseData.providerUserId).toBe('test-u-id')
+    expect(await prisma.userProfile.findUnique({ where: { id: 'test-inexistent-u-id' } })).toBeNull()
+  })
+
   it('Fail without name', async () => {
     baseRequestOptions.body = {
-      userId: 'test-u-id',
       name: '',
       addressIdList: [addressIdList[2]]
     }
@@ -582,7 +634,6 @@ describe('POST /api/wallets/', () => {
 
   it('Fail with repeated name', async () => {
     baseRequestOptions.body = {
-      userId: 'test-u-id',
       name: 'test-wallet',
       addressIdList: [addressIdList[2]]
     }
@@ -594,7 +645,6 @@ describe('POST /api/wallets/', () => {
 
   it('Fail with non-existent address', async () => {
     baseRequestOptions.body = {
-      userId: 'test-u-id',
       name: 'test-wallet2',
       addressIdList: ['uuid-non-existent1', 'uuid-non-existent2']
 
@@ -607,7 +657,6 @@ describe('POST /api/wallets/', () => {
 
   it('Succeed with paybutton that already belongs to other wallet', async () => {
     baseRequestOptions.body = {
-      userId: 'test-u-id',
       name: 'test-wallet3',
       addressIdList: [addressIdList[0]]
 
@@ -629,7 +678,6 @@ describe('POST /api/wallets/', () => {
 
   it('Succeed with address that already belongs to other wallet', async () => {
     baseRequestOptions.body = {
-      userId: 'test-u-id',
       name: 'test-wallet4',
       addressIdList: [addressIdList[2]]
 
@@ -783,6 +831,14 @@ describe('GET /api/wallet/[id]', () => {
     }
   })
 
+  it("Fail for fetching other user's wallet", async () => {
+    if (baseRequestOptions.query != null) baseRequestOptions.query.id = createdWalletsIds[0]
+    const res = await testEndpoint(baseRequestOptions, walletIdEndpoint, 'test-other-u-id')
+    expect(res.statusCode).toBe(400)
+    const responseData = res._getJSONData()
+    expect(responseData).toStrictEqual(RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400)
+  })
+
   it('Not find wallet for unknown id', async () => {
     if (baseRequestOptions.query != null) baseRequestOptions.query.id = 'mockeduuid-does-not-exist'
     const res = await testEndpoint(baseRequestOptions, walletIdEndpoint)
@@ -856,6 +912,27 @@ describe('PATCH /api/wallet/[id]', () => {
       createdAt: expect.anything(),
       updatedAt: expect.anything()
     })
+  })
+
+  it("Fail for updating other user's wallet", async () => {
+    const wallet = createdWallets[3]
+    if (baseRequestOptions.query != null) baseRequestOptions.query.id = wallet.id
+    if (baseRequestOptions.body != null) {
+      baseRequestOptions.body.userId = 'test-u-id'
+      baseRequestOptions.body.name = wallet.name + '-hijacked'
+      baseRequestOptions.body.isXECDefault = true
+      baseRequestOptions.body.isBCHDefault = true
+    }
+    const res = await testEndpoint(baseRequestOptions, walletIdEndpoint, 'test-other-u-id')
+    const responseData = res._getJSONData()
+    expect(res.statusCode).toBe(400)
+    expect(responseData).toStrictEqual(RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400)
+    const unchanged = await fetchWalletById(wallet.id)
+    expect(unchanged.name).toBe(wallet.name)
+    expect(unchanged.userProfile).toStrictEqual(wallet.userProfile)
+    expect(unchanged.userAddresses.map(a => a.address.id).sort()).toStrictEqual(
+      wallet.userAddresses.map(a => a.address.id).sort()
+    )
   })
 
   it('Fail for repeated wallet name', async () => {

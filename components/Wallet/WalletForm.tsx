@@ -13,18 +13,16 @@ import Button from 'components/Button'
 interface IProps {
   userAddresses: AddressWithPaybuttons[]
   refreshWalletList: Function
-  userId: string
   usedNetworks: UserNetworksInfo[]
 }
 
-export default function WalletForm ({ userAddresses, refreshWalletList, userId, usedNetworks }: IProps): ReactElement {
+export default function WalletForm ({ userAddresses, refreshWalletList, usedNetworks }: IProps): ReactElement {
   const { register, handleSubmit, reset } = useForm<WalletPOSTParameters>()
   const [modal, setModal] = useState(false)
   const [error, setError] = useState('')
   const [selectedAddressIdList, setSelectedAddressIdList] = useState([] as string[])
 
   async function onSubmit (params: WalletPOSTParameters): Promise<void> {
-    params.userId = userId
     params.addressIdList = selectedAddressIdList
     try {
       void await axios.post(`/api/wallet`, params)

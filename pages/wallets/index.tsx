@@ -146,7 +146,7 @@ export default class Wallets extends React.Component<WalletsProps, WalletsState>
           />
         }
         )}
-        <WalletForm userAddresses={this.state.userAddresses} refreshWalletList={this.refreshWalletList} userId={this.props.user.userProfile.id} usedNetworks={this.state.networksInfo}/>
+        <WalletForm userAddresses={this.state.userAddresses} refreshWalletList={this.refreshWalletList} usedNetworks={this.state.networksInfo}/>
         </div>
       </>
     )

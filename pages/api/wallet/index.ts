@@ -1,10 +1,14 @@
 import * as walletService from 'services/walletService'
 import { parseError, parseWalletPOSTRequest } from 'utils/validators'
 import { RESPONSE_MESSAGES } from 'constants/index'
+import { setSession } from 'utils/setSession'
 
 export default async (req: any, res: any): Promise<void> => {
   if (req.method === 'POST') {
-    const values = req.body
+    await setSession(req, res)
+    // The wallet is always created for the session's user: never trust a
+    // `userId` coming from the request body.
+    const values = { ...req.body, userId: req.session.userId }
     try {
       const createWalletInput = parseWalletPOSTRequest(values)
       const wallet = await walletService.createWallet(createWalletInput)

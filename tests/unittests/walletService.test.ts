@@ -175,6 +175,16 @@ describe('Update services', () => {
       expect(e.message).toMatch(RESPONSE_MESSAGES.NO_WALLET_FOUND_404.message)
     }
   })
+  it('Fail if wallet belongs to another user', async () => {
+    data.updateWalletInput.userId = 'another-uid'
+    expect.assertions(2)
+    try {
+      await walletService.updateWallet(mockedWallet.id, data.updateWalletInput)
+    } catch (e: any) {
+      expect(e.message).toMatch(RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400.message)
+    }
+    expect(prismaMock.wallet.update).not.toHaveBeenCalled()
+  })
   it('Fail if wallet has no userProfile associated', async () => {
     const otherWallet = {
       ...mockedWallet
