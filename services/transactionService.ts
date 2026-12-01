@@ -291,13 +291,31 @@ export async function fetchTransactionsWithPaybuttonsAndPricesForIdList (txIdLis
   })
 }
 
+/**
+ * Yields all of an address's txs, oldest first, in pages of `pageSize`.
+ * Pages by (timestamp, id) with a plain WHERE, not with Prisma's `cursor`: for
+ * an orderBy that isn't unique, Prisma sends a cursor query without a LIMIT and
+ * cuts the page out in memory, so every page read the address's whole remaining
+ * history from the DB and a full read cost O(n²) rows.
+ */
 export async function * generateTransactionsWithPaybuttonsAndPricesForAddress (addressId: string, pageSize = 1000): AsyncGenerator<TransactionsWithPaybuttonsAndPrices[]> {
-  let cursor: string | undefined
+  let last: { timestamp: number, id: string } | undefined
 
   while (true) {
     const txs = await prisma.transaction.findMany({
       where: {
-        addressId
+        addressId,
+        ...(last !== undefined
+          ? {
+              // After `last` in (timestamp, id) order. The redundant `gte` gives
+              // the DB a plain range on the (addressId, timestamp) index.
+              timestamp: { gte: last.timestamp },
+              OR: [
+                { timestamp: { gt: last.timestamp } },
+                { id: { gt: last.id } }
+              ]
+            }
+          : {})
       },
       include: {
         address: {
@@ -311,14 +329,15 @@ export async function * generateTransactionsWithPaybuttonsAndPricesForAddress (a
         },
         ...includePrices
       },
-      orderBy: {
-        timestamp: 'asc'
-      },
-      ...(cursor !== undefined ? { cursor: { id: cursor }, skip: 1 } : {}),
+      orderBy: [
+        { timestamp: 'asc' },
+        { id: 'asc' }
+      ],
       take: pageSize
     })
     if (txs.length === 0) break
-    cursor = txs[txs.length - 1].id
+    const lastTx = txs[txs.length - 1]
+    last = { timestamp: lastTx.timestamp, id: lastTx.id }
     yield txs as TransactionsWithPaybuttonsAndPrices[]
   }
 }
