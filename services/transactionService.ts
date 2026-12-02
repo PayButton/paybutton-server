@@ -5,6 +5,7 @@ import { fetchAddressBySubstring, fetchAddressById, fetchAddressesByPaybuttonId 
 import { AllPrices, QuoteValues, fetchAndStoreMissingPrices, fetchPricesForNetworkAndTimestamp, flattenTimestamp } from 'services/priceService'
 import _ from 'lodash'
 import { CacheSet } from 'redis/index'
+import { invalidatePaymentSummaries, refreshPaymentSummariesForTxs } from 'services/paymentSummaryService'
 import { redis } from 'redis/clientInstance'
 import { SimplifiedTransaction } from 'ws-service/types'
 import { OpReturnData, parseAddress } from 'utils/validators'
@@ -402,12 +403,30 @@ export async function upsertTransaction (
     }
   })
   const created = createdTx.createdAt.getTime() === createdTx.updatedAt.getTime()
-  const networkId = await getTransactionNetworkId(createdTx)
-  const ts = flattenTimestamp(createdTx.timestamp)
-  const allPrices = await fetchPricesForNetworkAndTimestamp(Number(networkId), ts, prisma, true)
-  await connectTransactionToPrices(createdTx, prisma, allPrices)
-  const txWithPaybuttonsAndPrices = await fetchTransactionWithPaybuttonsAndPrices(createdTx.id)
-  await CacheSet.txCreation(txWithPaybuttonsAndPrices, previous?.timestamp)
+  // Not seen above but updated rather than created: another writer created it
+  // in between (the mempool and block handlers can race), at a timestamp this
+  // one never saw.
+  const previousTimestamp = previous !== null ? previous.timestamp : (created ? undefined : 'unknown')
+  let txWithPaybuttonsAndPrices: TransactionsWithPaybuttonsAndPrices
+  try {
+    const networkId = await getTransactionNetworkId(createdTx)
+    const ts = flattenTimestamp(createdTx.timestamp)
+    const allPrices = await fetchPricesForNetworkAndTimestamp(Number(networkId), ts, prisma, true)
+    await connectTransactionToPrices(createdTx, prisma, allPrices)
+    txWithPaybuttonsAndPrices = await fetchTransactionWithPaybuttonsAndPrices(createdTx.id)
+  } catch (err) {
+    // The tx is stored, and possibly moved, even though pricing it failed: its
+    // payment summary must not keep counting it where it was.
+    if (previousTimestamp === 'unknown') {
+      await invalidatePaymentSummaries({ addressIds: [createdTx.addressId] }).catch(() => {})
+    } else {
+      await refreshPaymentSummariesForTxs([createdTx.timestamp, previousTimestamp]
+        .filter((timestamp): timestamp is number => timestamp !== undefined)
+        .map(timestamp => ({ addressId: createdTx.addressId, timestamp })))
+    }
+    throw err
+  }
+  await CacheSet.txCreation(txWithPaybuttonsAndPrices, previousTimestamp)
   return {
     tx: txWithPaybuttonsAndPrices,
     created
@@ -1150,19 +1169,28 @@ export async function fetchUnconfirmedTransactions (hash: string): Promise<Trans
 }
 
 export async function deleteTransactions (transactions: TransactionWithAddressAndPrices[]): Promise<void> {
-  await Promise.all(transactions.map(
-    async transaction => await prisma.transaction.delete({
-      where: {
-        id: transaction.id
-      }
-    })
-  ))
+  // Settled rather than failing fast: the caches have to hear about the txs
+  // that were deleted even if deleting another one of them failed.
+  const errors: unknown[] = []
+  await Promise.all(transactions.map(async transaction => {
+    try {
+      await prisma.transaction.delete({
+        where: {
+          id: transaction.id
+        }
+      })
+    } catch (err) {
+      errors.push(err)
+    }
+  }))
   try {
+    // All of them: refreshing around a tx that is still there changes nothing.
     await CacheSet.txsDeletion(transactions)
   } catch (err: any) {
     // The txs are gone either way; don't report the deletion itself as failed.
     console.error(`[CACHE] Failed to update caches for ${transactions.length} deleted txs: ${String(err?.message ?? err)}`)
   }
+  if (errors.length > 0) throw errors[0]
 }
 
 export async function markTransactionsOrphaned (hash: string): Promise<void> {

@@ -19,6 +19,23 @@ const clearDashboardsForAddresses = async (addressStringList: string[]): Promise
   await Promise.all(users.map(async u => await clearDashboardCache(u.id)))
 }
 
+/**
+ * Runs every step even if an earlier one fails, then throws the first failure:
+ * the DB (summaries) and Redis (caches) fail independently, and one being down
+ * shouldn't leave the other stale as well.
+ */
+const runAllSteps = async (steps: Array<() => Promise<void>>): Promise<void> => {
+  const errors: unknown[] = []
+  for (const step of steps) {
+    try {
+      await step()
+    } catch (err) {
+      errors.push(err)
+    }
+  }
+  if (errors.length > 0) throw errors[0]
+}
+
 /*
  * What has to follow a change to txs or paybuttons so that dashboards and
  * balances reflect it. Payment summaries (in the DB) are brought up to date
@@ -27,14 +44,24 @@ const clearDashboardsForAddresses = async (addressStringList: string[]): Promise
 export const CacheSet = {
   // `previousTimestamp` is the timestamp the tx had before this change, if it
   // existed already: confirming a tx moves it from when it was first seen to
-  // its block's time, and it must leave the bucket it was counted in.
-  txCreation: async (tx: TransactionsWithPaybuttonsAndPrices, previousTimestamp?: number): Promise<void> => {
+  // its block's time, and it must leave the bucket it was counted in. 'unknown'
+  // if it existed but where isn't known; its address's summary is then rebuilt.
+  txCreation: async (tx: TransactionsWithPaybuttonsAndPrices, previousTimestamp?: number | 'unknown'): Promise<void> => {
     // A balance being computed from the DB right now may have missed this tx.
     await bumpCacheGeneration(tx.address.address)
-    await refreshPaymentSummariesForTxs([
-      { addressId: tx.addressId, timestamp: tx.timestamp },
-      ...(previousTimestamp !== undefined ? [{ addressId: tx.addressId, timestamp: previousTimestamp }] : [])
-    ])
+    if (previousTimestamp === 'unknown') {
+      try {
+        await invalidatePaymentSummaries({ addressIds: [tx.addressId] })
+      } catch (err: any) {
+        // Recorded for retry; not a reason to fail the handling of the tx.
+        console.error(`[SUMMARY] Failed to mark payment summary of address ${tx.addressId} stale, will retry: ${String(err?.message ?? err)}`)
+      }
+    } else {
+      await refreshPaymentSummariesForTxs([
+        { addressId: tx.addressId, timestamp: tx.timestamp },
+        ...(previousTimestamp !== undefined ? [{ addressId: tx.addressId, timestamp: previousTimestamp }] : [])
+      ])
+    }
     const users = await fetchUsersForAddress(tx.address.address)
     await updateBalanceCacheFromTx(tx)
     await Promise.all(
@@ -48,23 +75,23 @@ export const CacheSet = {
   // their summaries are rebuilt whole rather than refreshed around the txs.
   txsCreation: async (txs: TransactionsWithPaybuttonsAndPrices[], updatedAddressIds: string[] = []): Promise<void> => {
     const updated = new Set(updatedAddressIds)
-    if (updated.size > 0) {
-      await invalidatePaymentSummaries({ addressIds: [...updated] })
-    }
-    await refreshPaymentSummariesForTxs(txs.filter(tx => !updated.has(tx.addressId)))
     const differentAddresses = [...new Set(txs.map(tx => tx.address.address))]
-    await clearDashboardsForAddresses(differentAddresses)
-    for (const addr of differentAddresses) {
-      await clearBalanceCache(addr)
-    }
+    await runAllSteps([
+      async () => {
+        if (updated.size > 0) await invalidatePaymentSummaries({ addressIds: [...updated] })
+      },
+      async () => await refreshPaymentSummariesForTxs(txs.filter(tx => !updated.has(tx.addressId))),
+      async () => await clearDashboardsForAddresses(differentAddresses),
+      ...differentAddresses.map(addr => async () => await clearBalanceCache(addr))
+    ])
   },
   txsDeletion: async (txs: CachedTxRef[]): Promise<void> => {
-    await refreshPaymentSummariesForTxs(txs)
     const differentAddresses = [...new Set(txs.map(tx => tx.address.address))]
-    await clearDashboardsForAddresses(differentAddresses)
-    for (const addr of differentAddresses) {
-      await clearBalanceCache(addr)
-    }
+    await runAllSteps([
+      async () => await refreshPaymentSummariesForTxs(txs),
+      async () => await clearDashboardsForAddresses(differentAddresses),
+      ...differentAddresses.map(addr => async () => await clearBalanceCache(addr))
+    ])
   },
   // After txs of these addresses were created, changed or linked to prices in
   // bulk (syncs, price relinking) without the caches being told which: mark
@@ -72,11 +99,11 @@ export const CacheSet = {
   // balance and their users' dashboard caches.
   addressesSynced: async (addressStringList: string[]): Promise<void> => {
     if (addressStringList.length === 0) return
-    await invalidatePaymentSummaries({ addresses: addressStringList })
-    for (const addressString of addressStringList) {
-      await clearBalanceCache(addressString)
-    }
-    await clearDashboardsForAddresses(addressStringList)
+    await runAllSteps([
+      async () => await invalidatePaymentSummaries({ addresses: addressStringList }),
+      ...addressStringList.map(addressString => async () => await clearBalanceCache(addressString)),
+      async () => await clearDashboardsForAddresses(addressStringList)
+    ])
   },
   // Payment summaries are per address and a dashboard reads which buttons use
   // which addresses when it is built, so a button change only has to drop it.

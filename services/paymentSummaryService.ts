@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client'
 import prisma from 'prisma-local/clientInstance'
+import { redis } from 'redis/clientInstance'
 import {
   CAD_QUOTE_ID,
   N_OF_QUOTES,
@@ -29,6 +30,8 @@ import {
  * - Bulk changes (syncs, price relinking) mark the address stale instead, and
  *   stale addresses are rebuilt whole: by the jobs process periodically, and
  *   when a dashboard needs one.
+ * - Marking an address stale is what everything else falls back on, so one that
+ *   fails is remembered (in Redis) and retried by the jobs process.
  */
 
 export const getPaymentSummaryBucketStart = (timestamp: number): number =>
@@ -192,17 +195,87 @@ export async function refreshPaymentSummariesForTxs (txs: TxSummaryRef[]): Promi
   try {
     await invalidatePaymentSummaries({ addressIds: toInvalidate })
   } catch (err: any) {
-    console.error(`[SUMMARY] Failed to mark ${toInvalidate.length} payment summaries stale: ${String(err?.message ?? err)}`)
+    // Recorded for retry by invalidatePaymentSummaries.
+    console.error(`[SUMMARY] Failed to mark ${toInvalidate.length} payment summaries stale, will retry: ${String(err?.message ?? err)}`)
   }
 }
 
 type AddressSelector = { addressIds: string[] } | { addresses: string[] } | 'all'
 
+// Invalidations that failed, to be retried: 'all', 'id:<address id>' or
+// 'address:<address string>'. In Redis because the failure can happen in the
+// app process (or a script) while the retry runs in the jobs process, and
+// because what usually makes one fail is the DB being unreachable.
+const PENDING_INVALIDATIONS_KEY = 'paymentSummaries:pendingInvalidations'
+
+const pendingMembersOf = (selector: AddressSelector): string[] => {
+  if (selector === 'all') return ['all']
+  return 'addressIds' in selector
+    ? selector.addressIds.map(id => `id:${id}`)
+    : selector.addresses.map(address => `address:${address}`)
+}
+
+async function recordPendingInvalidation (selector: AddressSelector): Promise<void> {
+  const members = pendingMembersOf(selector)
+  try {
+    for (let i = 0; i < members.length; i += PAYMENT_SUMMARY_INVALIDATION_BATCH_SIZE) {
+      await redis.sadd(PENDING_INVALIDATIONS_KEY, ...members.slice(i, i + PAYMENT_SUMMARY_INVALIDATION_BATCH_SIZE))
+    }
+  } catch (err: any) {
+    console.error(`[SUMMARY] Failed to record ${members.length} payment summary invalidations for retry: ${String(err?.message ?? err)}`)
+  }
+}
+
 /**
  * Marks the payment summaries of these addresses stale: their rows stay (and
- * keep being served) until rebuildAddressPaymentSummary replaces them.
+ * keep being served) until rebuildAddressPaymentSummary replaces them. If it
+ * fails, the invalidation is recorded for retryPendingPaymentSummaryInvalidations
+ * before the error is thrown: a summary left marked as built would otherwise
+ * never be looked at again.
  */
 export async function invalidatePaymentSummaries (selector: AddressSelector): Promise<void> {
+  try {
+    await invalidatePaymentSummariesNow(selector)
+  } catch (err) {
+    await recordPendingInvalidation(selector)
+    throw err
+  }
+}
+
+/**
+ * Retries the invalidations that failed, in any process. Never throws: what
+ * fails again stays recorded for the next call. Returns how many were pending.
+ */
+export async function retryPendingPaymentSummaryInvalidations (): Promise<number> {
+  let members: string[]
+  try {
+    members = await redis.smembers(PENDING_INVALIDATIONS_KEY)
+    // Taken off the list before being retried, not after: one recorded again
+    // while the retry runs must not be removed along with the ones it covers.
+    if (members.length > 0) await redis.srem(PENDING_INVALIDATIONS_KEY, ...members)
+  } catch (err: any) {
+    console.error(`[SUMMARY] Failed to read pending payment summary invalidations: ${String(err?.message ?? err)}`)
+    return 0
+  }
+  if (members.length === 0) return 0
+  const withPrefix = (prefix: string): string[] =>
+    members.filter(member => member.startsWith(prefix)).map(member => member.slice(prefix.length))
+  const selectors: AddressSelector[] = members.includes('all')
+    ? ['all']
+    : [{ addressIds: withPrefix('id:') }, { addresses: withPrefix('address:') }]
+  for (const selector of selectors) {
+    try {
+      await invalidatePaymentSummariesNow(selector)
+    } catch (err: any) {
+      console.error(`[SUMMARY] Retrying payment summary invalidations failed again: ${String(err?.message ?? err)}`)
+      await recordPendingInvalidation(selector)
+    }
+  }
+  console.log(`[SUMMARY] Retried ${members.length} pending payment summary invalidations.`)
+  return members.length
+}
+
+async function invalidatePaymentSummariesNow (selector: AddressSelector): Promise<void> {
   const invalidate = async (where: Prisma.Sql): Promise<void> => {
     // From Address rather than a list of values, so ids of addresses deleted
     // meanwhile are skipped instead of failing the whole statement.
@@ -343,10 +416,12 @@ export async function fetchStalePaymentSummaryAddressIds (addressIds: string[]):
 
 /**
  * Rebuilds every payment summary that is stale or was never built (after the
- * migration that added them, that is all of them).
+ * migration that added them, that is all of them), after retrying the
+ * invalidations that failed earlier.
  */
 export async function rebuildStalePaymentSummaries (): Promise<{ stale: number, built: number }> {
   if (process.env.SKIP_CACHE_REBUILD !== undefined) return { stale: 0, built: 0 }
+  await retryPendingPaymentSummaryInvalidations()
   const startTime = Date.now()
   let stale = 0
   let built = 0

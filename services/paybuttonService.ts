@@ -173,7 +173,7 @@ export async function createPaybutton (values: CreatePaybuttonInput): Promise<Cr
       }
     })
   )
-  return await prisma.$transaction(async (prisma) => {
+  const result = await prisma.$transaction(async (prisma) => {
     // Creates or updates the `addressesOnUserProfile` objects
     await updateAddressUserConnectors({
       userId: values.userId,
@@ -206,12 +206,15 @@ export async function createPaybutton (values: CreatePaybuttonInput): Promise<Cr
       },
       include: includeAddresses
     })
-    await CacheSet.paybuttonCreation({ userId: values.userId })
     return {
       paybutton: pb,
       createdAddresses: createdAddresses.map(addrObj => addrObj.address)
     }
   })
+  // Once committed: a dashboard built before that wouldn't have the button,
+  // and would be cached again after an earlier clear.
+  await CacheSet.paybuttonCreation({ userId: values.userId })
+  return result
 }
 
 export async function deletePaybutton (values: DeletePaybuttonInput): Promise<PaybuttonWithAddresses> {

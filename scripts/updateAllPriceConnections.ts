@@ -2,7 +2,6 @@ import { flattenTimestamp } from '../services/priceService'
 import prisma from 'prisma-local/clientInstance'
 import { connectTransactionsListToPrices } from 'services/transactionService'
 import { invalidatePaymentSummaries } from 'services/paymentSummaryService'
-import { Transaction } from '@prisma/client'
 import moment from 'moment'
 import { exit } from 'process'
 
@@ -48,13 +47,18 @@ async function fixMisconnectedTxs (): Promise<void> {
 
   console.log('Fixing misconnected txs...')
   while (true) {
-    const txsToFix: Transaction[] = []
     // Get txs page
     const txs = await prisma.transaction.findMany({
       orderBy: {
         timestamp: 'asc'
       },
       include: {
+        // connectTransactionsListToPrices needs each tx's network.
+        address: {
+          select: {
+            networkId: true
+          }
+        },
         prices: {
           select: {
             price: {
@@ -70,6 +74,7 @@ async function fixMisconnectedTxs (): Promise<void> {
       take: pageSize
     })
 
+    const txsToFix: typeof txs = []
     const viewedCount = page * pageSize + txs.length
 
     // Finish if empty
@@ -90,8 +95,13 @@ async function fixMisconnectedTxs (): Promise<void> {
       console.log('Tx ids:\n', txsToFix.map(t => t.id).join('\n'))
       await connectTransactionsListToPrices(txsToFix)
       // Their payment summaries still group these txs under the old prices;
-      // the jobs process rebuilds the ones marked stale.
-      await invalidatePaymentSummaries({ addressIds: txsToFix.map(t => t.addressId) })
+      // the jobs process rebuilds the ones marked stale. If marking them fails
+      // it is recorded for that process to retry, so carry on with the rest.
+      try {
+        await invalidatePaymentSummaries({ addressIds: txsToFix.map(t => t.addressId) })
+      } catch (err: any) {
+        console.error(`Failed to mark the payment summaries of ${txsToFix.length} fixed txs stale, will be retried by the jobs process: ${String(err?.message ?? err)}`)
+      }
       console.log(`[${viewedCount}/${total}] Finished fixing ${txsToFix.length} txs.`)
     }
     console.log(`[${viewedCount}/${total}]`)

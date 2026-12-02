@@ -62,6 +62,24 @@ describe('CacheSet.txCreation', () => {
       { addressId: 'a', timestamp: 1000 }
     ])
   })
+
+  it('marks the address stale when the tx existed but where it was is unknown', async () => {
+    await CacheSet.txCreation(tx('a', 5000), 'unknown')
+
+    expect(invalidatePaymentSummaries).toHaveBeenCalledWith({ addressIds: ['a'] })
+    expect(refreshPaymentSummariesForTxs).not.toHaveBeenCalled()
+    expect(clearDashboardCache).toHaveBeenCalledTimes(2)
+  })
+
+  it('still handles the tx when marking its address stale fails', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+    ;(invalidatePaymentSummaries as jest.Mock).mockRejectedValueOnce(new Error('db down'))
+
+    await expect(CacheSet.txCreation(tx('a', 5000), 'unknown')).resolves.toBeUndefined()
+
+    expect(updateBalanceCacheFromTx).toHaveBeenCalledTimes(1)
+    expect(clearDashboardCache).toHaveBeenCalledTimes(2)
+  })
 })
 
 describe('CacheSet.txsCreation', () => {
@@ -84,6 +102,26 @@ describe('CacheSet.txsCreation', () => {
 
     expect(invalidatePaymentSummaries).toHaveBeenCalledWith({ addressIds: ['b'] })
     expect(refreshPaymentSummariesForTxs).toHaveBeenCalledWith([txs[0]])
+  })
+
+  it('still refreshes the created txs and drops the caches when marking an address stale fails', async () => {
+    const txs = [tx('a', 1000), tx('b', 3000)]
+    ;(invalidatePaymentSummaries as jest.Mock).mockRejectedValueOnce(new Error('db down'))
+
+    await expect(CacheSet.txsCreation(txs, ['b'])).rejects.toThrow('db down')
+
+    expect(refreshPaymentSummariesForTxs).toHaveBeenCalledWith([txs[0]])
+    expect(clearDashboardCache).toHaveBeenCalledWith('user-1')
+    expect((clearBalanceCache as jest.Mock).mock.calls.map(c => c[0])).toEqual(['ecash:a', 'ecash:b'])
+  })
+
+  it('still marks addresses stale when a cache can\'t be dropped', async () => {
+    ;(clearBalanceCache as jest.Mock).mockRejectedValueOnce(new Error('redis down'))
+
+    await expect(CacheSet.txsCreation([tx('a', 1000), tx('b', 3000)], ['b'])).rejects.toThrow('redis down')
+
+    expect(invalidatePaymentSummaries).toHaveBeenCalledWith({ addressIds: ['b'] })
+    expect(clearBalanceCache).toHaveBeenCalledTimes(2)
   })
 })
 
@@ -108,6 +146,16 @@ describe('CacheSet.addressesSynced', () => {
     expect(clearDashboardCache).toHaveBeenCalledWith('user-1')
     expect(callOrder(['summary', invalidatePaymentSummaries], ['dashboard', clearDashboardCache]))
       .toEqual(['summary', 'dashboard'])
+  })
+
+  it('still drops the balances and dashboards when marking the summaries stale fails', async () => {
+    ;(invalidatePaymentSummaries as jest.Mock).mockRejectedValueOnce(new Error('db down'))
+
+    // Rejects, so callers that keep a retry list still retry.
+    await expect(CacheSet.addressesSynced(['ecash:a', 'ecash:b'])).rejects.toThrow('db down')
+
+    expect((clearBalanceCache as jest.Mock).mock.calls.map(c => c[0])).toEqual(['ecash:a', 'ecash:b'])
+    expect(clearDashboardCache).toHaveBeenCalledWith('user-1')
   })
 
   it('does nothing for an empty list', async () => {

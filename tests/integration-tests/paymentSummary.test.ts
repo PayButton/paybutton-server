@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client'
 import moment from 'moment-timezone'
 import prisma from 'prisma-local/clientInstance'
-import { getUserDashboardData } from 'redis/dashboardCache'
+import { clearDashboardCache, getUserDashboardData } from 'redis/dashboardCache'
 import {
   fetchOldestPaymentSummaryBucket,
   fetchPaymentSummaryTotals,
@@ -12,7 +12,8 @@ import {
   rebuildPaymentSummaries,
   rebuildStalePaymentSummaries,
   refreshPaymentSummariesForTxs,
-  refreshPaymentSummaryForTimestamps
+  refreshPaymentSummaryForTimestamps,
+  retryPendingPaymentSummaryInvalidations
 } from 'services/paymentSummaryService'
 import { deleteTransactions, upsertTransaction } from 'services/transactionService'
 import { CAD_QUOTE_ID, PAYMENT_SUMMARY_BUCKET_SECONDS, USD_QUOTE_ID, XEC_NETWORK_ID } from 'constants/index'
@@ -141,6 +142,8 @@ beforeAll(async () => {
 beforeEach(async () => {
   await clearFixtures()
   await resetPrices()
+  await retryPendingPaymentSummaryInvalidations()
+  await clearDashboardCache(USER_ID)
 })
 
 afterAll(async () => {
@@ -255,6 +258,46 @@ describe('marking payment summaries stale', () => {
 
     expect(await isStale(addressA)).toBe(true)
     await expect(rebuildAddressPaymentSummary(addressA)).resolves.toBe(true)
+  })
+
+  it('remembers an invalidation that failed and applies it on the next rebuild pass', async () => {
+    await addTx(addressA, today + 10, 1)
+    await rebuildAddressPaymentSummary(addressA)
+    await addTx(addressA, today + 20, 1)
+    const executeRaw = jest.spyOn(prisma, '$executeRaw').mockRejectedValue(new Error('connection lost'))
+
+    await expect(invalidatePaymentSummaries({ addressIds: [addressA] })).rejects.toThrow('connection lost')
+    executeRaw.mockRestore()
+    // Still marked as built, so nothing would ever look at it again...
+    expect(await isStale(addressA)).toBe(false)
+
+    // ...if the rebuild pass didn't retry what failed.
+    await rebuildStalePaymentSummaries()
+
+    expect((await totalsOf(addressA)).payments).toBe(2)
+    await expect(retryPendingPaymentSummaryInvalidations()).resolves.toBe(0)
+  })
+
+  it('keeps a failed invalidation pending until it succeeds, for ids, addresses and "all"', async () => {
+    await rebuildPaymentSummaries([addressA, addressB])
+    const executeRaw = jest.spyOn(prisma, '$executeRaw').mockRejectedValue(new Error('connection lost'))
+    await expect(invalidatePaymentSummaries({ addressIds: [addressA] })).rejects.toThrow()
+    await expect(invalidatePaymentSummaries({ addresses: ['ecash:qpaymentsummarytestaddressbbbbbbbbbbbbbbbbbb'] })).rejects.toThrow()
+
+    // Retried while the DB is still failing: nothing is lost.
+    await expect(retryPendingPaymentSummaryInvalidations()).resolves.toBe(2)
+    executeRaw.mockRestore()
+    expect(await fetchStalePaymentSummaryAddressIds([addressA, addressB])).toEqual([])
+
+    await expect(retryPendingPaymentSummaryInvalidations()).resolves.toBe(2)
+    expect(await fetchStalePaymentSummaryAddressIds([addressA, addressB])).toEqual([addressA, addressB])
+
+    await rebuildPaymentSummaries([addressA, addressB])
+    const failAgain = jest.spyOn(prisma, '$executeRaw').mockRejectedValue(new Error('connection lost'))
+    await expect(invalidatePaymentSummaries('all')).rejects.toThrow()
+    failAgain.mockRestore()
+    await expect(retryPendingPaymentSummaryInvalidations()).resolves.toBe(1)
+    expect(await fetchStalePaymentSummaryAddressIds([addressA, addressB])).toEqual([addressA, addressB])
   })
 
   it('rebuilds every stale or missing summary in one pass', async () => {

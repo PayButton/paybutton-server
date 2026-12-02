@@ -9,6 +9,7 @@ import * as addressService from 'services/addressService'
 import { RESPONSE_MESSAGES } from 'constants/index'
 import moment from 'moment-timezone'
 import * as priceService from 'services/priceService'
+import * as paymentSummaryService from 'services/paymentSummaryService'
 import { redis } from 'redis/clientInstance'
 
 const PRICE_RELINK_PENDING_KEY = 'prices:relinkPending'
@@ -117,6 +118,75 @@ describe('Create services', () => {
     await transactionService.upsertTransaction(argsTransaction)
 
     expect(mockCacheTx).toHaveBeenCalledWith(mockedTransaction, undefined)
+  })
+
+  describe('existing transactions and failures', () => {
+    const { prices, ...argsTransaction } = { ...mockedTransaction, addressId: mockedBCHAddress.id }
+    let mockCacheTx: jest.SpyInstance
+    let refreshSummaries: jest.SpyInstance
+    let invalidateSummaries: jest.SpyInstance
+
+    beforeEach(() => {
+      prisma.transaction.upsert = prismaMock.transaction.upsert
+      prismaMock.transaction.findUniqueOrThrow.mockResolvedValue(mockedTransaction)
+      prisma.transaction.findUniqueOrThrow = prismaMock.transaction.findUniqueOrThrow
+      prisma.transaction.findUnique = prismaMock.transaction.findUnique
+      prismaMock.address.findUnique.mockResolvedValue(mockedBCHAddress)
+      prisma.address.findUnique = prismaMock.address.findUnique
+      prismaMock.price.findUniqueOrThrow.mockResolvedValue(mockedUSDPriceOnTransaction.price)
+      prisma.price.findUniqueOrThrow = prismaMock.price.findUniqueOrThrow
+      prismaMock.pricesOnTransactions.deleteMany.mockResolvedValue({ count: 0 })
+      prisma.pricesOnTransactions.deleteMany = prismaMock.pricesOnTransactions.deleteMany
+      prismaMock.pricesOnTransactions.createMany.mockResolvedValue({ count: 2 })
+      prisma.pricesOnTransactions.createMany = prismaMock.pricesOnTransactions.createMany
+      mockCacheTx = jest.spyOn(CacheSet, 'txCreation').mockResolvedValue()
+      refreshSummaries = jest.spyOn(paymentSummaryService, 'refreshPaymentSummariesForTxs').mockResolvedValue()
+      invalidateSummaries = jest.spyOn(paymentSummaryService, 'invalidatePaymentSummaries').mockResolvedValue()
+    })
+
+    afterEach(() => {
+      jest.restoreAllMocks()
+    })
+
+    it('Tells the caches when a transaction existed but was created by another writer meanwhile', async () => {
+      // Not there when looked up, yet the upsert updated a row instead of creating one.
+      const updatedByThisWrite = { ...mockedTransaction, updatedAt: new Date(mockedTransaction.createdAt.getTime() + 5000) }
+      prismaMock.transaction.findUnique.mockResolvedValueOnce(null).mockResolvedValue(mockedTransaction)
+      prismaMock.transaction.upsert.mockResolvedValue(updatedByThisWrite)
+
+      const result = await transactionService.upsertTransaction(argsTransaction)
+
+      expect(result.created).toBe(false)
+      expect(mockCacheTx).toHaveBeenCalledWith(mockedTransaction, 'unknown')
+    })
+
+    it('Refreshes the payment summary where a transaction was and is when pricing it fails', async () => {
+      const previousTimestamp = mockedTransaction.timestamp - 3600
+      prismaMock.transaction.findUnique.mockResolvedValueOnce({ timestamp: previousTimestamp } as any)
+      prismaMock.transaction.upsert.mockResolvedValue(mockedTransaction)
+      jest.spyOn(priceService, 'fetchPricesForNetworkAndTimestamp').mockRejectedValue(new Error('no prices'))
+
+      await expect(transactionService.upsertTransaction(argsTransaction)).rejects.toThrow('no prices')
+
+      expect(refreshSummaries).toHaveBeenCalledWith([
+        { addressId: mockedTransaction.addressId, timestamp: mockedTransaction.timestamp },
+        { addressId: mockedTransaction.addressId, timestamp: previousTimestamp }
+      ])
+      expect(invalidateSummaries).not.toHaveBeenCalled()
+      expect(mockCacheTx).not.toHaveBeenCalled()
+    })
+  })
+
+  it('Tells the caches about deleted transactions even if deleting one of them fails', async () => {
+    const other = { ...mockedTransaction, id: 'other-id' }
+    prismaMock.transaction.delete.mockRejectedValueOnce(new Error('already gone')).mockResolvedValue(other)
+    prisma.transaction.delete = prismaMock.transaction.delete
+    const mockCacheDeletion = jest.spyOn(CacheSet, 'txsDeletion').mockResolvedValue()
+
+    await expect(transactionService.deleteTransactions([mockedTransaction, other])).rejects.toThrow('already gone')
+
+    expect(prismaMock.transaction.delete).toHaveBeenCalledTimes(2)
+    expect(mockCacheDeletion).toHaveBeenCalledWith([mockedTransaction, other])
   })
 
   it('Tells the caches which transactions were deleted', async () => {
