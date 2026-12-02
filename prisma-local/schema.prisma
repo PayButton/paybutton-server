@@ -338,4 +338,6 @@ model AddressPaymentSummaryState {
   // When the address's whole history was last summarized; null while stale.
   builtAt       DateTime?
   address       Address   @relation(fields: [addressId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([builtAt])
 }

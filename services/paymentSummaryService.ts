@@ -6,10 +6,13 @@ import {
   N_OF_QUOTES,
   PAYMENT_SUMMARY_BUCKET_SECONDS,
   PAYMENT_SUMMARY_INSERT_BATCH_SIZE,
+  PAYMENT_SUMMARY_AGED_REBUILD_SPREAD_MS,
   PAYMENT_SUMMARY_INVALIDATION_BATCH_SIZE,
+  PAYMENT_SUMMARY_MAX_AGE_MS,
   PAYMENT_SUMMARY_MAX_BUCKETS_PER_REFRESH,
   PAYMENT_SUMMARY_REBUILD_CONCURRENCY,
   PAYMENT_SUMMARY_REBUILD_FAILURE_BACKOFF_MS,
+  PAYMENT_SUMMARY_REBUILD_REPEAT_DELAY,
   PAYMENT_SUMMARY_REBUILD_WINDOW_TXS,
   PAYMENT_SUMMARY_STALE_PAGE_SIZE,
   PAYMENT_SUMMARY_WRITE_MAX_TRIES,
@@ -32,6 +35,8 @@ import {
  *   when a dashboard needs one.
  * - Marking an address stale is what everything else falls back on, so one that
  *   fails is remembered (in Redis) and retried by the jobs process.
+ * - Whatever all of that still misses is bounded by age: a summary not rebuilt
+ *   for a week is rebuilt anyway.
  */
 
 export const getPaymentSummaryBucketStart = (timestamp: number): number =>
@@ -389,26 +394,34 @@ async function withRebuildSlot<T> (fn: () => Promise<T>): Promise<T> {
   }
 }
 
+const isRebuildBackedOff = (addressId: string): boolean => {
+  const failedAt = rebuildFailedAt.get(addressId)
+  return failedAt !== undefined && Date.now() - failedAt < PAYMENT_SUMMARY_REBUILD_FAILURE_BACKOFF_MS
+}
+
 /**
- * Rebuilds the payment summary of each of these addresses that is stale, one
- * after the other. Never throws; returns how many are now built.
+ * Rebuilds the payment summary of each of these addresses that is stale (or,
+ * with `evenIfBuilt`, of each of them), one after the other. Never throws;
+ * returns how many are now built.
  */
-export async function rebuildPaymentSummaries (addressIds: string[]): Promise<number> {
+export async function rebuildPaymentSummaries (addressIds: string[], { evenIfBuilt = false } = {}): Promise<number> {
   // Set when running on a production dump, to keep full-history reads off a dev machine's DB.
   if (process.env.SKIP_CACHE_REBUILD !== undefined) return 0
   let built = 0
   for (const addressId of new Set(addressIds)) {
     let run = rebuildsInFlight.get(addressId)
     if (run === undefined) {
-      const failedAt = rebuildFailedAt.get(addressId)
-      if (failedAt !== undefined && Date.now() - failedAt < PAYMENT_SUMMARY_REBUILD_FAILURE_BACKOFF_MS) continue
+      if (isRebuildBackedOff(addressId)) continue
       run = (async () => {
         try {
           const result = await withRebuildSlot(async () => {
-            // Checked once it is this address's turn: another caller's rebuild
-            // may have finished while this one was waiting.
-            const stale = await fetchStalePaymentSummaryAddressIds([addressId])
-            return stale.length === 0 || await rebuildAddressPaymentSummary(addressId)
+            if (!evenIfBuilt) {
+              // Checked once it is this address's turn: another caller's rebuild
+              // may have finished while this one was waiting.
+              const stale = await fetchStalePaymentSummaryAddressIds([addressId])
+              if (stale.length === 0) return true
+            }
+            return await rebuildAddressPaymentSummary(addressId)
           })
           rebuildFailedAt.delete(addressId)
           return result
@@ -473,6 +486,33 @@ export async function rebuildStalePaymentSummaries (): Promise<{ stale: number, 
     console.log(`[SUMMARY] Rebuilt ${built}/${stale} stale payment summaries in ${elapsed}s.`)
   }
   return { stale, built }
+}
+
+/**
+ * Rebuilds the oldest of the payment summaries that haven't been rebuilt for
+ * PAYMENT_SUMMARY_MAX_AGE_MS, though nothing marked them stale. They stay
+ * marked as built meanwhile: they are presumably right, this is the safety net
+ * for when they aren't. Each call (the jobs process makes one per rebuild pass)
+ * takes only as many as spreads all the summaries over
+ * PAYMENT_SUMMARY_AGED_REBUILD_SPREAD_MS. Returns how many it rebuilt.
+ */
+export async function rebuildAgedPaymentSummaries (): Promise<number> {
+  if (process.env.SKIP_CACHE_REBUILD !== undefined) return 0
+  const total = await prisma.addressPaymentSummaryState.count()
+  const perPass = Math.max(1, Math.ceil(total * PAYMENT_SUMMARY_REBUILD_REPEAT_DELAY / PAYMENT_SUMMARY_AGED_REBUILD_SPREAD_MS))
+  const aged = await prisma.addressPaymentSummaryState.findMany({
+    where: { builtAt: { lt: new Date(Date.now() - PAYMENT_SUMMARY_MAX_AGE_MS) } },
+    orderBy: { builtAt: 'asc' },
+    select: { addressId: true },
+    // More than it will take, so ones whose rebuild keeps failing don't hold
+    // up the ones after them.
+    take: perPass * 2 + 10
+  })
+  const addressIds = aged.map(state => state.addressId).filter(id => !isRebuildBackedOff(id)).slice(0, perPass)
+  if (addressIds.length === 0) return 0
+  const rebuilt = await rebuildPaymentSummaries(addressIds, { evenIfBuilt: true })
+  console.log(`[SUMMARY] Rebuilt ${rebuilt}/${addressIds.length} payment summaries that had reached their maximum age.`)
+  return rebuilt
 }
 
 /** The start of the oldest summary bucket of these addresses, if any has payments. */

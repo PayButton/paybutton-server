@@ -18,6 +18,7 @@ CREATE TABLE `AddressPaymentSummaryState` (
     `invalidations` INTEGER NOT NULL DEFAULT 0,
     `builtAt` DATETIME(3) NULL,
 
+    INDEX `AddressPaymentSummaryState_builtAt_idx`(`builtAt`),
     PRIMARY KEY (`addressId`)
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 

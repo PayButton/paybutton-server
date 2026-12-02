@@ -9,6 +9,7 @@ jest.mock('bullmq', () => ({ Worker: jest.fn() }))
 jest.mock('../../redis/clientInstance', () => ({ redisBullMQ: {} }))
 jest.mock('../../services/paymentSummaryService', () => ({
   invalidatePaymentSummaries: jest.fn(),
+  rebuildAgedPaymentSummaries: jest.fn(),
   rebuildStalePaymentSummaries: jest.fn()
 }))
 jest.mock('../../redis/balanceCache', () => ({ clearBalanceCache: jest.fn() }))

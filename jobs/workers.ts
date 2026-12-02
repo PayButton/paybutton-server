@@ -7,7 +7,7 @@ import { SyncProgressTracker } from 'redis/syncProgress'
 import { fetchAllAddresses } from 'services/addressService'
 import { cleanupExpiredClientPayments } from 'services/clientPaymentService'
 import { multiBlockchainClient } from 'services/chronikService'
-import { invalidatePaymentSummaries, rebuildStalePaymentSummaries } from 'services/paymentSummaryService'
+import { invalidatePaymentSummaries, rebuildAgedPaymentSummaries, rebuildStalePaymentSummaries } from 'services/paymentSummaryService'
 import { connectAllTransactionsToPrices } from 'services/transactionService'
 import { fetchAllUsers, fetchUsersForAddresses } from 'services/userService'
 
@@ -175,11 +175,13 @@ export const linkUnpricedTransactionsWorker = async (queueName: string): Promise
 // Rebuilds the payment summaries (what dashboards are built from) of addresses
 // marked stale by a sync or by price linking, and of addresses that have none
 // yet. The first run after the migration that added them builds all of them.
+// Then, as a safety net, a few of those that haven't been rebuilt for a week.
 export const rebuildPaymentSummariesWorker = async (queueName: string): Promise<void> => {
   const worker = new Worker(
     queueName,
     async () => {
       await rebuildStalePaymentSummaries()
+      await rebuildAgedPaymentSummaries()
     },
     {
       connection: redisBullMQ,

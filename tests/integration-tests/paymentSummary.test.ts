@@ -10,6 +10,7 @@ import {
   invalidatePaymentSummaries,
   PaymentSummaryTotals,
   rebuildAddressPaymentSummary,
+  rebuildAgedPaymentSummaries,
   rebuildPaymentSummaries,
   rebuildStalePaymentSummaries,
   refreshPaymentSummariesForTxs,
@@ -374,6 +375,71 @@ describe('rebuilding payment summaries on request', () => {
 
     await new Promise(resolve => setTimeout(resolve, REBUILD_FAILURE_BACKOFF_MS + 50))
     await expect(rebuildPaymentSummaries([addressA])).resolves.toBe(1)
+  })
+})
+
+describe('rebuilding payment summaries that have reached their maximum age', () => {
+  const DAY_MS = 24 * 60 * 60 * 1000
+  const setAge = async (addressId: string, days: number): Promise<void> => {
+    await prisma.addressPaymentSummaryState.update({ where: { addressId }, data: { builtAt: new Date(Date.now() - days * DAY_MS) } })
+  }
+  const builtAt = async (addressId: string): Promise<number> =>
+    (await prisma.addressPaymentSummaryState.findUniqueOrThrow({ where: { addressId } })).builtAt?.getTime() ?? 0
+
+  // Both addresses summarized, then given a tx their summaries were never told about.
+  beforeEach(async () => {
+    await addTx(addressA, today + 10, 1)
+    await addTx(addressB, today + 10, 1)
+    await rebuildPaymentSummaries([addressA, addressB])
+    await addTx(addressA, today + 20, 1)
+    await addTx(addressB, today + 20, 1)
+  })
+
+  it('rebuilds a summary nothing marked stale once it is a week old, correcting what it had missed', async () => {
+    await setAge(addressA, 6)
+    await expect(rebuildAgedPaymentSummaries()).resolves.toBe(0)
+    expect((await totalsOf(addressA)).payments).toBe(1)
+
+    await setAge(addressA, 8)
+    await expect(rebuildAgedPaymentSummaries()).resolves.toBe(1)
+
+    expect((await totalsOf(addressA)).payments).toBe(2)
+    expect(await isStale(addressA)).toBe(false)
+    expect(await builtAt(addressA)).toBeGreaterThan(Date.now() - 60 * 1000)
+    // The one that isn't that old is left alone.
+    expect((await totalsOf(addressB)).payments).toBe(1)
+  })
+
+  it('takes the oldest first and only a share of them per pass', async () => {
+    await setAge(addressA, 8)
+    await setAge(addressB, 9)
+
+    await expect(rebuildAgedPaymentSummaries()).resolves.toBe(1)
+    expect((await totalsOf(addressB)).payments).toBe(2)
+    expect((await totalsOf(addressA)).payments).toBe(1)
+
+    await expect(rebuildAgedPaymentSummaries()).resolves.toBe(1)
+    expect((await totalsOf(addressA)).payments).toBe(2)
+    await expect(rebuildAgedPaymentSummaries()).resolves.toBe(0)
+  })
+
+  it('moves on to the next one when the oldest one\'s rebuild fails', async () => {
+    await setAge(addressA, 9)
+    await setAge(addressB, 8)
+    const transaction = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(new Error('connection lost'))
+
+    await expect(rebuildAgedPaymentSummaries()).resolves.toBe(0)
+    transaction.mockRestore()
+    // Still marked as built: its totals are still served as they were.
+    expect(await isStale(addressA)).toBe(false)
+
+    await expect(rebuildAgedPaymentSummaries()).resolves.toBe(1)
+    expect((await totalsOf(addressB)).payments).toBe(2)
+    expect((await totalsOf(addressA)).payments).toBe(1)
+
+    await new Promise(resolve => setTimeout(resolve, REBUILD_FAILURE_BACKOFF_MS + 50))
+    await expect(rebuildAgedPaymentSummaries()).resolves.toBe(1)
+    expect((await totalsOf(addressA)).payments).toBe(2)
   })
 })
 
