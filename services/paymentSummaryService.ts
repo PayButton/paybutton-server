@@ -36,8 +36,9 @@ import {
  *   when a dashboard needs one.
  * - Marking an address stale is what everything else falls back on, so one that
  *   fails is remembered (in Redis) and retried by the jobs process.
- * - Whatever all of that still misses is bounded by age: a summary not rebuilt
- *   for a week is rebuilt anyway.
+ * - Whatever all of that still misses is caught by age: a summary not rebuilt
+ *   for a week becomes due for a rebuild anyway (by the jobs process, over the
+ *   following day or so; when it is due, not a deadline).
  */
 
 export const getPaymentSummaryBucketStart = (timestamp: number): number =>

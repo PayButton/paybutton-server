@@ -234,9 +234,10 @@ export const PAYMENT_SUMMARY_WRITE_MAX_TRIES = 3
 export const PAYMENT_SUMMARY_REBUILD_FAILURE_BACKOFF_MS = 10 * 60 * 1000
 // How often the jobs process rebuilds stale payment summaries.
 export const PAYMENT_SUMMARY_REBUILD_REPEAT_DELAY = 5 * 60 * 1000
-// A summary not rebuilt for this long is rebuilt even though nothing marked it
-// stale. Everything that keeps a summary current can fail to (a lost stale
-// mark, a race between two writers), and this bounds how long that can last.
+// A summary not rebuilt for this long becomes due for a rebuild even though
+// nothing marked it stale. Everything that keeps a summary current can fail to
+// (a lost stale mark, a race between two writers), and this is what eventually
+// corrects it. It is when the rebuild is due, not a deadline for it.
 export const PAYMENT_SUMMARY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 // Summaries that reach that age together (all of them, a week after the first
 // run) are rebuilt over this long rather than in one go.
