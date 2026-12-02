@@ -63,6 +63,9 @@ Available commands:
   jl, jobslogs                [paybutton-dev]     watch jobs logs
   js, jobsstop                [paybutton-dev]     stop jobs
   jr, jobsrestart             [paybutton-dev]     restart jobs
+  ll, listenerlogs            [paybutton-dev]     watch chronik listener logs
+  ls, listenerstop            [paybutton-dev]     stop the chronik listener (no payments are detected while stopped)
+  lr, listenerrestart         [paybutton-dev]     restart the chronik listener
   sl, serverlogs              [paybutton-dev]     watch WS server logs
   ss, serverstop              [paybutton-dev]     stop WS server
   sr, serverrestart           [paybutton-dev]     restart WS server

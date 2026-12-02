@@ -16,6 +16,7 @@ import prisma from '../../prisma-local/clientInstance'
 import { executeAddressTriggers } from '../../services/triggerService'
 import { CacheSet } from '../../redis/index'
 import { rebuildPaymentSummaries } from '../../services/paymentSummaryService'
+import * as chronikListenerService from '../../services/chronikListenerService'
 
 process.env.WS_AUTH_KEY = 'test-auth-key'
 
@@ -2142,5 +2143,94 @@ describe('stale syncing flags', () => {
       expect(setSyncingBatch).toHaveBeenCalledTimes(2)
       expect(setSyncingBatch).toHaveBeenLastCalledWith(['ecash:addr-1', 'ecash:addr-2'], false)
     })
+  })
+})
+
+describe('which process listens for txs', () => {
+  const address = (id: string): any => ({ id, address: fromHash160('ecash', 'p2pkh', 'c5d2460186f7233c927e7db2dcc703c0e500b653'), networkId: 1 })
+  let role: jest.SpyInstance
+  let enqueue: jest.SpyInstance
+
+  beforeEach(() => {
+    role = jest.spyOn(chronikListenerService, 'getChronikProcessRole')
+    enqueue = jest.spyOn(chronikListenerService, 'enqueueAddressSync').mockResolvedValue()
+  })
+
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  it('opens no chronik WebSocket and no broadcast socket in a web process', async () => {
+    role.mockReturnValue('web')
+
+    const client = new ChronikBlockchainClient('ecash')
+    await client.waitForLatencyTest()
+
+    expect(client.chronikWSEndpoint).toBeUndefined()
+    expect(client.wsEndpoint).toBeUndefined()
+    expect(client.getSubscribedAddresses()).toEqual([])
+    // Still able to query chronik.
+    expect(client.chronik).toBeDefined()
+  })
+
+  it('opens both in the listener process', async () => {
+    role.mockReturnValue('listener')
+
+    const client = new ChronikBlockchainClient('ecash')
+    await client.waitForLatencyTest()
+
+    expect(client.chronikWSEndpoint).toBeDefined()
+    expect(client.wsEndpoint).toBeDefined()
+  })
+
+  it('cannot subscribe addresses in a web process', async () => {
+    role.mockReturnValue('web')
+    const client = new ChronikBlockchainClient('ecash')
+    await client.waitForLatencyTest()
+
+    const result = await client.subscribeAddresses([address('a')])
+
+    expect(Object.keys(result.failedAddressesWithErrors)).toEqual([address('a').address])
+  })
+
+  it('hands new addresses to the listener from a web process instead of syncing them itself', async () => {
+    role.mockReturnValue('web')
+    const sync = jest.spyOn(multiBlockchainClient, 'syncAndSubscribeAddresses')
+
+    await multiBlockchainClient.requestSyncAndSubscribeAddresses([address('a'), address('b')])
+
+    expect(enqueue).toHaveBeenCalledWith(['a', 'b'])
+    expect(sync).not.toHaveBeenCalled()
+  })
+
+  it('syncs and subscribes new addresses itself in the listener process', async () => {
+    role.mockReturnValue('listener')
+    const sync = jest.spyOn(multiBlockchainClient, 'syncAndSubscribeAddresses').mockResolvedValue({
+      failedAddressesWithErrors: {},
+      successfulAddressesWithCount: {}
+    })
+
+    await multiBlockchainClient.requestSyncAndSubscribeAddresses([address('a')])
+
+    expect(sync).toHaveBeenCalledWith([address('a')])
+    expect(enqueue).not.toHaveBeenCalled()
+  })
+
+  it('does not reject on callers that don\'t wait for it', async () => {
+    role.mockReturnValue('web')
+    enqueue.mockRejectedValue(new Error('redis down'))
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
+
+    await expect(multiBlockchainClient.requestSyncAndSubscribeAddresses([address('a')])).resolves.toBeUndefined()
+
+    expect(errorSpy).toHaveBeenCalled()
+  })
+
+  it('does nothing for an empty list', async () => {
+    role.mockReturnValue('web')
+
+    await multiBlockchainClient.requestSyncAndSubscribeAddresses([])
+
+    expect(enqueue).not.toHaveBeenCalled()
   })
 })

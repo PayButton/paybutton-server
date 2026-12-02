@@ -37,7 +37,7 @@ export const generatePaymentId = async (address: string, amount?: Prisma.Decimal
   })
 
   if (!isAddressRegistered) {
-    void multiBlockchainClient.syncAndSubscribeAddresses([clientPayment.address])
+    void multiBlockchainClient.requestSyncAndSubscribeAddresses([clientPayment.address])
   }
 
   return clientPayment.paymentId

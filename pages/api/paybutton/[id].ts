@@ -59,7 +59,7 @@ export default async (
       const updatePaybuttonInput = parsePaybuttonPATCHRequest(params, paybuttonId)
       const updatedPaybuttonObj = await paybuttonService.updatePaybutton(updatePaybuttonInput)
       const addressList = await fetchAddressesArray(updatedPaybuttonObj.createdAddresses)
-      void multiBlockchainClient.syncAndSubscribeAddresses(addressList)
+      void multiBlockchainClient.requestSyncAndSubscribeAddresses(addressList)
       res.status(200).json(updatedPaybuttonObj.paybutton)
     } catch (err: any) {
       const parsedError = parseError(err)

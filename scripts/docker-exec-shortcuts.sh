@@ -86,6 +86,15 @@ case "$command" in
         yarn docker js
         eval "$base_command_node" pm2 --time restart jobs
         ;;
+    "listenerlogs" | "ll")
+        eval "$base_command_node" pm2 logs chronikListener
+        ;;
+    "listenerstop" | "ls")
+        eval "$base_command_node" pm2 stop chronikListener
+        ;;
+    "listenerrestart" | "lr")
+        eval "$base_command_node" pm2 --time restart chronikListener
+        ;;
     "serverlogs" | "sl")
         eval "$base_command_node" pm2 logs WSServer
         ;;
@@ -176,6 +185,9 @@ case "$command" in
         echo "  jl, jobslogs                [$node_container_name]     watch jobs logs"
         echo "  js, jobsstop                [$node_container_name]     stop jobs"
         echo "  jr, jobsrestart             [$node_container_name]     restart jobs"
+        echo "  ll, listenerlogs            [$node_container_name]     watch chronik listener logs"
+        echo "  ls, listenerstop            [$node_container_name]     stop the chronik listener (no payments are detected while stopped)"
+        echo "  lr, listenerrestart         [$node_container_name]     restart the chronik listener"
         echo "  sl, serverlogs              [$node_container_name]     watch WS server logs"
         echo "  ss, serverstop              [$node_container_name]     stop WS server"
         echo "  sr, serverrestart           [$node_container_name]     restart WS server"

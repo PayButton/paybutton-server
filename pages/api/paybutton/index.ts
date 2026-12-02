@@ -14,7 +14,7 @@ export default async (req: any, res: any): Promise<void> => {
       const createPaybuttonInput = parsePaybuttonPOSTRequest(values)
       const createdPaybuttonObj = await paybuttonService.createPaybutton(createPaybuttonInput)
       const addressList = await fetchAddressesArray(createdPaybuttonObj.createdAddresses)
-      void multiBlockchainClient.syncAndSubscribeAddresses(addressList)
+      void multiBlockchainClient.requestSyncAndSubscribeAddresses(addressList)
       res.status(200).json(createdPaybuttonObj.paybutton)
     } catch (err: any) {
       const parsedErr = parseError(err)

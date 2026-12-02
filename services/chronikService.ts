@@ -22,6 +22,7 @@ import {
 } from './transactionService'
 import { CacheSet } from 'redis/index'
 import { rebuildPaymentSummaries } from './paymentSummaryService'
+import { enqueueAddressSync, getChronikProcessRole } from './chronikListenerService'
 import {
   updateClientPaymentStatus,
   getClientPayment
@@ -134,9 +135,10 @@ export class ChronikBlockchainClient {
   chronik!: ChronikClient
   networkId!: number
   networkSlug!: string
-  chronikWSEndpoint!: WsEndpoint
+  // Not set in a 'web' process, which only queries chronik over HTTP.
+  chronikWSEndpoint?: WsEndpoint
   confirmedTxsHashesFromLastBlock!: string[]
-  wsEndpoint!: Socket
+  wsEndpoint?: Socket
   CHRONIK_MSG_PREFIX!: string
   lastProcessedMessages!: ProcessedMessages
   initializing!: boolean
@@ -172,13 +174,17 @@ export class ChronikBlockchainClient {
       this.latencyTestFinished = true
       this.CHRONIK_MSG_PREFIX = `[CHRONIK — ${networkSlug}]`
       this.confirmedTxsHashesFromLastBlock = []
-      this.openWs()
       this.lastProcessedMessages = { confirmed: {}, unconfirmed: {} }
-      this.wsEndpoint = io(`${config.wsBaseURL}/broadcast`, {
-        query: {
-          key: process.env.WS_AUTH_KEY
-        }
-      })
+      // The next server leaves new txs to the chronik listener process: every
+      // process with the WebSocket open would handle (and broadcast) them too.
+      if (getChronikProcessRole() !== 'web') {
+        this.openWs()
+        this.wsEndpoint = io(`${config.wsBaseURL}/broadcast`, {
+          query: {
+            key: process.env.WS_AUTH_KEY
+          }
+        })
+      }
     })()
   }
 
@@ -308,7 +314,8 @@ export class ChronikBlockchainClient {
   }
 
   public getSubscribedAddresses (): string[] {
-    const ret = this.chronikWSEndpoint.subs.scripts.map((script: WsSubScriptClient) => fromHash160(this.networkSlug, script.scriptType as AddressType, script.payload))
+    const scripts = this.chronikWSEndpoint?.subs.scripts ?? []
+    const ret = scripts.map((script: WsSubScriptClient) => fromHash160(this.networkSlug, script.scriptType as AddressType, script.payload))
     return [...new Set(ret)]
   }
 
@@ -771,7 +778,7 @@ export class ChronikBlockchainClient {
         broadcastTxData.address = address.address
         broadcastTxData.txs = simplifiedTransactions
 
-        this.wsEndpoint.emit(SOCKET_MESSAGES.TXS_BROADCAST, broadcastTxData)
+        this.wsEndpoint?.emit(SOCKET_MESSAGES.TXS_BROADCAST, broadcastTxData)
         if (runTriggers) {
           await executeAddressTriggers(broadcastTxData, this.networkId)
         }
@@ -1063,7 +1070,7 @@ export class ChronikBlockchainClient {
         }
         await this.syncBlockTransactions(msg.blockHash)
         console.log(`${this.CHRONIK_MSG_PREFIX}: [${msg.msgType}] Syncing done.`)
-        const subsCount = this.chronikWSEndpoint.subs.scripts.length
+        const subsCount = this.getSubscribedAddresses().length
         console.log(`${this.CHRONIK_MSG_PREFIX}: [INFO] *Currently Subscribed to ${subsCount} addresses*`)
         this.confirmedTxsHashesFromLastBlock = []
       }
@@ -1100,7 +1107,7 @@ export class ChronikBlockchainClient {
     )
     broadcastTxData.txs = [newSimplifiedTransaction]
     try {
-      this.wsEndpoint.emit(SOCKET_MESSAGES.TXS_BROADCAST, broadcastTxData)
+      this.wsEndpoint?.emit(SOCKET_MESSAGES.TXS_BROADCAST, broadcastTxData)
     } catch (err: any) {
       console.error(RESPONSE_MESSAGES.COULD_NOT_BROADCAST_TX_TO_WS_SERVER_500.message, err.stack)
     }
@@ -1116,7 +1123,7 @@ export class ChronikBlockchainClient {
     const newSimplifiedTransaction = getSimplifiedTrasaction(createdTx, inputAddresses, outputAddresses)
     broadcastTxData.txs = [newSimplifiedTransaction]
     try { // emit broadcast for both unconfirmed and confirmed txs
-      this.wsEndpoint.emit(SOCKET_MESSAGES.TXS_BROADCAST, broadcastTxData)
+      this.wsEndpoint?.emit(SOCKET_MESSAGES.TXS_BROADCAST, broadcastTxData)
     } catch (err: any) {
       console.error(RESPONSE_MESSAGES.COULD_NOT_BROADCAST_TX_TO_WS_SERVER_500.message, err.stack)
     }
@@ -1195,10 +1202,12 @@ export class ChronikBlockchainClient {
       )
     if (addresses.length === 0) return { failedAddressesWithErrors }
 
+    const endpoint = this.chronikWSEndpoint
     await Promise.all(
       addresses.map(async (address) => {
         try {
-          this.chronikWSEndpoint.subscribeToAddress(address.address)
+          if (endpoint === undefined) throw new Error('This process has no chronik WebSocket to subscribe addresses on.')
+          endpoint.subscribeToAddress(address.address)
         } catch (err: any) {
           failedAddressesWithErrors[address.address] = err.stack
         }
@@ -1641,23 +1650,13 @@ class MultiBlockchainClient {
     }
   }
 
-  private isRunningApp (): boolean {
-    if (
-      process.env.NEXT_PHASE !== PHASE_PRODUCTION_BUILD &&
-      process.env.NODE_ENV !== 'test' &&
-      process.env.JOBS_ENV === undefined
-    ) {
-      return true
-    }
-    return false
-  }
-
   private instantiateChronikClient (networkSlug: string, asyncOperations: Array<Promise<void>>): ChronikBlockchainClient {
     console.log(`[CHRONIK — ${networkSlug}] Instantiating client...`)
     const newClient = new ChronikBlockchainClient(networkSlug)
 
-    // Subscribe addresses & Sync lost transactions on DB upon client initialization
-    if (this.isRunningApp()) {
+    // Only the chronik listener subscribes to the addresses in the database:
+    // that is what makes it the process new txs are reported to.
+    if (getChronikProcessRole() === 'listener') {
       asyncOperations.push(
         (async () => {
           await newClient.waitForLatencyTest()
@@ -1665,7 +1664,7 @@ class MultiBlockchainClient {
           await newClient.subscribeInitialAddresses()
         })()
       )
-    } else if (process.env.NODE_ENV === 'test' || process.env.JOBS_ENV !== undefined) {
+    } else if (process.env.NEXT_PHASE !== PHASE_PRODUCTION_BUILD) {
       asyncOperations.push(
         (async () => {
           await newClient.waitForLatencyTest()
@@ -1749,6 +1748,28 @@ class MultiBlockchainClient {
     return [...bch, ...xec]
   }
 
+  /**
+   * Has these (new) addresses synced and subscribed to, by whichever process
+   * does that: this one if it is the chronik listener, else the listener is
+   * asked to and this returns once the request is queued.
+   */
+  public async requestSyncAndSubscribeAddresses (addresses: Address[]): Promise<void> {
+    if (addresses.length === 0) return
+    try {
+      if (getChronikProcessRole() === 'web') {
+        await enqueueAddressSync(addresses.map(a => a.id))
+        return
+      }
+      await this.syncAndSubscribeAddresses(addresses)
+    } catch (err: any) {
+      // Callers don't wait for this (it can take minutes), so it mustn't reject
+      // on them. The addresses are still picked up: the listener subscribes to
+      // every address in the database when it starts, and the jobs process
+      // syncs them all when it does.
+      console.error(`[CHRONIK]: Failed to sync and subscribe ${addresses.length} addresses: ${String(err?.message ?? err)}`)
+    }
+  }
+
   public async syncAndSubscribeAddresses (addresses: Address[]): Promise<SyncAndSubscriptionReturn> {
     await this.subscribeAddresses(addresses)
     const result = await this.syncAddresses(addresses)
@@ -1784,7 +1805,7 @@ class MultiBlockchainClient {
       Object.values(this.clients).map(async (c) => {
         try {
           c.closeWs()
-          c.wsEndpoint.close()
+          c.wsEndpoint?.close()
         } catch (err: any) {
           console.error(`Failed to close connections for client: ${err.message as string}`)
         }

@@ -206,6 +206,14 @@ export type BLOCKCHAIN_CLIENT_OPTIONS = 'chronik'
 export const UPSERT_TRANSACTION_PRICES_ON_DB_TIMEOUT = 15000
 export const DEFAULT_TX_PAGE_SIZE = 100
 
+// How often the chronik listener process reports what it is subscribed to, and
+// how long without a report means it isn't running.
+export const CHRONIK_LISTENER_STATUS_INTERVAL_MS = 30 * 1000
+export const CHRONIK_LISTENER_STATUS_STALE_MS = 3 * 60 * 1000
+// Requests to sync and subscribe new addresses the listener handles at once. A
+// large address takes minutes to sync and shouldn't keep the next ones waiting.
+export const ADDRESS_SYNC_WORKER_CONCURRENCY = 4
+
 // Width of the buckets address payments are pre-aggregated in (see
 // paymentSummaryService). 15 minutes because every timezone's UTC offset is a
 // multiple of it, so buckets never straddle a day boundary of any timezone.

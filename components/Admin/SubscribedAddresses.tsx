@@ -6,6 +6,7 @@ import TableContainer from 'components/TableContainer/TableContainer'
 export default function SubscribedAddresses (): JSX.Element {
   const [ecashSubscribedAddresses, setEcashSubscribedAddresses] = useState<string[]>([])
   const [bitcoincashSubscribedAddresses, setBitcoincashSubscribedAddresses] = useState<string[]>([])
+  const [listener, setListener] = useState<{ updatedAt: number, stale: boolean } | undefined>()
 
   useEffect(() => {
     void (async () => {
@@ -14,6 +15,7 @@ export default function SubscribedAddresses (): JSX.Element {
       const subscribedBitcoincashAddresses = ok.bitcoincash?.map((value: string) => ({ address: value }))
       setEcashSubscribedAddresses(subscribedEcashAddresses)
       setBitcoincashSubscribedAddresses(subscribedBitcoincashAddresses)
+      setListener(ok.listener)
     })()
   }, [])
 
@@ -43,6 +45,14 @@ export default function SubscribedAddresses (): JSX.Element {
 
   return <>
     <h3>Subscribed Addresses</h3>
+    {listener !== undefined && (
+      <p>
+        {listener.stale
+          ? 'The chronik listener process has stopped reporting: new payments are not being detected. Last report: '
+          : 'Reported by the chronik listener process at '}
+        {new Date(listener.updatedAt).toLocaleString()}
+      </p>
+    )}
         <h4> eCash</h4>
       <TableContainer columns={columns} data={ecashSubscribedAddresses ?? []} ssr/>
         <h4> Bitcoin Cash</h4>
