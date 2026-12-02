@@ -2,8 +2,7 @@ import { AddressPaymentInfo } from 'services/addressService'
 import { invalidatePaymentSummaries, refreshPaymentSummariesForTxs, TxSummaryRef } from 'services/paymentSummaryService'
 import { TransactionsWithPaybuttonsAndPrices } from 'services/transactionService'
 import { fetchUsersForAddress, fetchUsersForAddresses } from 'services/userService'
-import { clearBalanceCache, getBalanceForAddress, updateBalanceCacheFromTx } from './balanceCache'
-import { bumpCacheGeneration } from './cacheGeneration'
+import { clearBalanceCache, getBalanceForAddress } from './balanceCache'
 import { clearDashboardCache, getUserDashboardData } from './dashboardCache'
 import { DashboardData } from './types'
 
@@ -47,8 +46,6 @@ export const CacheSet = {
   // its block's time, and it must leave the bucket it was counted in. 'unknown'
   // if it existed but where isn't known; its address's summary is then rebuilt.
   txCreation: async (tx: TransactionsWithPaybuttonsAndPrices, previousTimestamp?: number | 'unknown'): Promise<void> => {
-    // A balance being computed from the DB right now may have missed this tx.
-    await bumpCacheGeneration(tx.address.address)
     if (previousTimestamp === 'unknown') {
       try {
         await invalidatePaymentSummaries({ addressIds: [tx.addressId] })
@@ -62,8 +59,11 @@ export const CacheSet = {
         ...(previousTimestamp !== undefined ? [{ addressId: tx.addressId, timestamp: previousTimestamp }] : [])
       ])
     }
+    // Dropped rather than adjusted by the tx's amount: this also runs when a tx
+    // that is already counted changes (every tx is seen in the mempool and again
+    // in its block), and a balance computed meanwhile may or may not include it.
+    await clearBalanceCache(tx.address.address)
     const users = await fetchUsersForAddress(tx.address.address)
-    await updateBalanceCacheFromTx(tx)
     await Promise.all(
       users.map(async u => {
         await clearDashboardCache(u.id)

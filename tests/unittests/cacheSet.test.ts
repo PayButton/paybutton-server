@@ -1,15 +1,13 @@
 import { CacheSet } from 'redis/index'
-import { clearBalanceCache, updateBalanceCacheFromTx } from 'redis/balanceCache'
+import { clearBalanceCache } from 'redis/balanceCache'
 import { clearDashboardCache } from 'redis/dashboardCache'
 import { invalidatePaymentSummaries, refreshPaymentSummariesForTxs } from 'services/paymentSummaryService'
 import { fetchUsersForAddress, fetchUsersForAddresses } from 'services/userService'
 
 jest.mock('redis/balanceCache', () => ({
   clearBalanceCache: jest.fn(),
-  updateBalanceCacheFromTx: jest.fn(),
   getBalanceForAddress: jest.fn()
 }))
-jest.mock('redis/cacheGeneration', () => ({ bumpCacheGeneration: jest.fn() }))
 jest.mock('redis/dashboardCache', () => ({
   clearDashboardCache: jest.fn(),
   getUserDashboardData: jest.fn()
@@ -47,7 +45,7 @@ describe('CacheSet.txCreation', () => {
     await CacheSet.txCreation(tx('a', 1000))
 
     expect(refreshPaymentSummariesForTxs).toHaveBeenCalledWith([{ addressId: 'a', timestamp: 1000 }])
-    expect(updateBalanceCacheFromTx).toHaveBeenCalledTimes(1)
+    expect(clearBalanceCache).toHaveBeenCalledWith('ecash:a')
     expect((clearDashboardCache as jest.Mock).mock.calls.map(c => c[0])).toEqual(['user-1', 'user-2'])
     // A dashboard dropped before the summary is current could be rebuilt from the old one.
     expect(callOrder(['summary', refreshPaymentSummariesForTxs], ['dashboard', clearDashboardCache]))
@@ -61,6 +59,14 @@ describe('CacheSet.txCreation', () => {
       { addressId: 'a', timestamp: 5000 },
       { addressId: 'a', timestamp: 1000 }
     ])
+  })
+
+  it('drops the cached balance instead of adding the tx to it, so a tx seen twice is counted once', async () => {
+    // First seen in the mempool, then again when its block confirms it.
+    await CacheSet.txCreation(tx('a', 1000))
+    await CacheSet.txCreation(tx('a', 5000), 1000)
+
+    expect((clearBalanceCache as jest.Mock).mock.calls.map(c => c[0])).toEqual(['ecash:a', 'ecash:a'])
   })
 
   it('marks the address stale when the tx existed but where it was is unknown', async () => {
@@ -77,7 +83,7 @@ describe('CacheSet.txCreation', () => {
 
     await expect(CacheSet.txCreation(tx('a', 5000), 'unknown')).resolves.toBeUndefined()
 
-    expect(updateBalanceCacheFromTx).toHaveBeenCalledTimes(1)
+    expect(clearBalanceCache).toHaveBeenCalledWith('ecash:a')
     expect(clearDashboardCache).toHaveBeenCalledTimes(2)
   })
 })
