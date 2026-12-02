@@ -206,24 +206,49 @@ export type BLOCKCHAIN_CLIENT_OPTIONS = 'chronik'
 export const UPSERT_TRANSACTION_PRICES_ON_DB_TIMEOUT = 15000
 export const DEFAULT_TX_PAGE_SIZE = 100
 
-export const PAYMENT_WEEK_KEY_FORMAT = 'YYYY:WW'
-
-// After a payment cache rebuild of an address fails, further rebuild requests
-// for it are skipped for this long instead of restarting the full read on every
-// dashboard load or new tx.
-export const CACHE_REBUILD_FAILURE_BACKOFF_MS = 10 * 60 * 1000
-// A rebuild invalidated while it was reading writes its result anyway and then
-// re-applies the txs touched since it started. The start is moved back by this
-// margin to cover clock skew between app (updatedAt) and DB (createdAt) clocks.
-export const CACHE_CATCH_UP_MARGIN_MS = 5 * 60 * 1000
-// Catch-up passes (each re-applying what changed during the previous one)
-// before giving up on an address that keeps changing.
-export const CACHE_CATCH_UP_MAX_ROUNDS = 5
-// Payment cache keys checked for existence per Redis pipeline round trip.
-export const CACHE_EXISTS_BATCH_SIZE = 1000
-// Payment cache week keys fetched per MGET. Kept smaller than the EXISTS batch
-// since each value holds a whole week of payments.
-export const CACHE_MGET_BATCH_SIZE = 200
+// Width of the buckets address payments are pre-aggregated in (see
+// paymentSummaryService). 15 minutes because every timezone's UTC offset is a
+// multiple of it, so buckets never straddle a day boundary of any timezone.
+export const PAYMENT_SUMMARY_BUCKET_SECONDS = 15 * 60
+// Txs of an address summarized per DB transaction when rebuilding its summary.
+export const PAYMENT_SUMMARY_REBUILD_WINDOW_TXS = 50000
+// Summary rows written per INSERT.
+export const PAYMENT_SUMMARY_INSERT_BATCH_SIZE = 5000
+// Addresses marked stale per statement.
+export const PAYMENT_SUMMARY_INVALIDATION_BATCH_SIZE = 1000
+// A batch of txs touching more buckets of one address than this marks the
+// address stale (to be rebuilt whole) instead of refreshing each bucket.
+export const PAYMENT_SUMMARY_MAX_BUCKETS_PER_REFRESH = 20
+// Stale addresses fetched per query by the periodic rebuild.
+export const PAYMENT_SUMMARY_STALE_PAGE_SIZE = 500
+export const PAYMENT_SUMMARY_WRITE_TIMEOUT = 5 * 60 * 1000
+// How long a summary write waits for a DB connection from the pool.
+export const PAYMENT_SUMMARY_WRITE_MAX_WAIT = 15 * 1000
+// Summary rebuilds running at once in a process. Each holds a DB connection
+// while it runs, and after a deploy every dashboard load may ask for some.
+export const PAYMENT_SUMMARY_REBUILD_CONCURRENCY = 2
+// Tries per summary write that hits a deadlock or lock wait timeout.
+export const PAYMENT_SUMMARY_WRITE_MAX_TRIES = 3
+// After an address's summary rebuild fails, further requests for it in the same
+// process are skipped for this long instead of retrying on every dashboard poll.
+export const PAYMENT_SUMMARY_REBUILD_FAILURE_BACKOFF_MS = 10 * 60 * 1000
+// How often the jobs process rebuilds stale payment summaries.
+export const PAYMENT_SUMMARY_REBUILD_REPEAT_DELAY = 5 * 60 * 1000
+// A summary not rebuilt for this long becomes due for a rebuild even though
+// nothing marked it stale. Everything that keeps a summary current can fail to
+// (a lost stale mark, a race between two writers), and this is what eventually
+// corrects it. It is when the rebuild is due, not a deadline for it.
+export const PAYMENT_SUMMARY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+// Summaries that reach that age together (all of them, a week after the first
+// run) are rebuilt over this long rather than in one go.
+export const PAYMENT_SUMMARY_AGED_REBUILD_SPREAD_MS = 24 * 60 * 60 * 1000
+// How long one of those is left alone after its rebuild fails, so that the ones
+// that keep failing don't take the place of the others in every pass.
+export const PAYMENT_SUMMARY_AGED_REBUILD_RETRY_MS = 24 * 60 * 60 * 1000
+// A cached dashboard is dropped when one of its user's addresses gets a tx. The
+// TTL covers what doesn't: the day rolling over, today's prices changing and
+// stale summaries being rebuilt.
+export const DASHBOARD_CACHE_TTL_SECONDS = 60
 
 export const PRIMARY_XEC_COLOR = '#0074C2'
 export const SECONDARY_XEC_COLOR = '#FFFFFF'

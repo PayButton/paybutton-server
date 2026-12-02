@@ -21,6 +21,7 @@ import {
   invalidateCachesForAddresses
 } from './transactionService'
 import { CacheSet } from 'redis/index'
+import { rebuildPaymentSummaries } from './paymentSummaryService'
 import {
   updateClientPaymentStatus,
   getClientPayment
@@ -1222,7 +1223,7 @@ export class ChronikBlockchainClient {
       `${commitTuples.length}`
     )
 
-    // Addresses whose cached payments/balance are now stale.
+    // Addresses whose payment summary and cached balance are now stale.
     const addressStringById = new Map(commitTuples.map(t => [t.row.addressId, t.addressString]))
     const changedAddresses = [...new Set([
       ...syncResult.inserted.map(t => t.addressId),
@@ -1250,11 +1251,11 @@ export class ChronikBlockchainClient {
       }
     }
 
-    // The bulk path doesn't update cached payments, so drop the caches of addresses
-    // with newly priced or updated txs now instead of waiting for the end of the
-    // sync, which an interrupted sync never reaches (and the next sync won't see
-    // these txs as changed again). Txs left unpriced are invalidated by
-    // connectAllTransactionsToPrices once it links them.
+    // The bulk path doesn't update payment summaries, so mark those of addresses
+    // with newly priced or updated txs stale (and drop their caches) now instead
+    // of waiting for the end of the sync, which an interrupted sync never reaches
+    // (and the next sync won't see these txs as changed again). Txs left unpriced
+    // are invalidated by connectAllTransactionsToPrices once it links them.
     const updatedAddresses = syncResult.updatedAddressIds
       .map(id => addressStringById.get(id))
       .filter((a): a is string => a !== undefined)
@@ -1757,9 +1758,10 @@ class MultiBlockchainClient {
 
   // syncAddresses commits through the bulk path, which defers price linking and
   // cache updates to the sync job. On-demand syncs (new paybutton/address, client
-  // payment) run outside that job, so link prices and drop stale caches here —
-  // otherwise the synced txs stay unpriced and missing from payments until the
-  // next restart, and a cache rebuilt mid-sync stays partial.
+  // payment) run outside that job, so link prices, mark payment summaries stale
+  // and drop stale caches here — otherwise the synced txs stay unpriced and
+  // missing from payments until the next restart, and a summary rebuilt mid-sync
+  // stays partial.
   private async finalizeOnDemandSync (addresses: Address[]): Promise<void> {
     if (addresses.length === 0) return
     try {
@@ -1772,6 +1774,9 @@ class MultiBlockchainClient {
     } catch (err: any) {
       console.error(`[CHRONIK]: Failed to invalidate caches after syncing ${addresses.length} addresses: ${err.message as string}`)
     }
+    // Now rather than on the jobs process's next pass, so the dashboard of
+    // whoever just added these addresses isn't left flagged as incomplete.
+    void rebuildPaymentSummaries(addresses.map(a => a.id))
   }
 
   public async destroy (): Promise<void> {

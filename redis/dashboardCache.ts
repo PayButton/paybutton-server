@@ -1,221 +1,187 @@
 import { redis } from './clientInstance'
-import { getPaymentStream, isBackgroundRebuildActive } from 'redis/paymentCache'
-import { ChartData, DashboardData, Payment, ButtonData, PaymentDataByButton, ChartColor, PeriodData, ButtonDisplayData } from './types'
+import { ChartData, DashboardData, PaymentDataByButton, PeriodData } from './types'
 import { Prisma } from '@prisma/client'
-import moment, { DurationInputArg2 } from 'moment'
-import { XEC_NETWORK_ID, BCH_NETWORK_ID } from 'constants/index'
+import moment from 'moment-timezone'
+import { XEC_NETWORK_ID, BCH_NETWORK_ID, DASHBOARD_CACHE_TTL_SECONDS } from 'constants/index'
 import { QuoteValues } from 'services/priceService'
-import { getOldestPositiveTxForUser } from 'services/transactionService'
+import { fetchPaybuttonArrayByUserId, PaybuttonWithAddresses } from 'services/paybuttonService'
+import {
+  fetchOldestPaymentSummaryBucket,
+  fetchPaymentSummaryTotals,
+  fetchStalePaymentSummaryAddressIds,
+  rebuildPaymentSummaries
+} from 'services/paymentSummaryService'
+
+const CHART_COLORS = { revenue: '#66fe91', payments: '#669cfe' }
+const THIRTY_DAYS = 30
+const SEVEN_DAYS = 7
+const MONTHS_IN_YEAR = 12
 
 // USERID:dashboard
 const getDashboardSummaryKey = (userId: string): string => {
   return `${userId}:dashboard`
 }
 
-const getChartLabels = function (n: number, periodString: string, formatString = 'M/D'): string[] {
-  return [...new Array(n)].map((_, idx) => moment().startOf('day').subtract(idx, periodString as DurationInputArg2).format(formatString)).reverse()
+interface Totals {
+  payments: number
+  usd: Prisma.Decimal
+  cad: Prisma.Decimal
+  lastPayment: number
 }
 
-const filterLastPayments = function (lowerThreshold: moment.Moment, upperThreshold: moment.Moment, paymentList: Payment[]): Payment[] {
-  return paymentList.filter((p) => {
-    const tMoment = moment(p.timestamp * 1000)
-    return lowerThreshold < tMoment && tMoment < upperThreshold
-  })
+const emptyTotals = (): Totals => ({
+  payments: 0,
+  usd: new Prisma.Decimal(0),
+  cad: new Prisma.Decimal(0),
+  lastPayment: 0
+})
+
+const addTotals = (into: Totals, totals: Totals): void => {
+  into.payments += totals.payments
+  into.usd = into.usd.plus(totals.usd)
+  into.cad = into.cad.plus(totals.cad)
+  into.lastPayment = Math.max(into.lastPayment, totals.lastPayment)
 }
 
-const getChartData = function (n: number, periodString: string, dataArray: number[] | QuoteValues[], borderColor: string, formatString = 'M/D'): ChartData {
-  let isMultiQuote = false
-  if (dataArray.length > 0 && typeof dataArray[0] !== 'number') {
-    isMultiQuote = true
-  }
-  return {
-    isMultiQuote,
-    labels: getChartLabels(n, periodString, formatString),
-    datasets: [
-      {
-        data: dataArray,
-        borderColor
-      }
-    ]
-  }
+const sumTotals = (list: Totals[]): Totals => {
+  const sum = emptyTotals()
+  list.forEach(totals => addTotals(sum, totals))
+  return sum
 }
 
-const getNumberOfMonths = async function (userId: string): Promise<number> {
-  const oldestTx = await getOldestPositiveTxForUser(userId)
-  if (oldestTx === null) return 0
-  const oldestDate = moment(oldestTx.timestamp * 1000)
-  const today = moment()
-  const floatDiff = today.diff(oldestDate.startOf('month'), 'months', true)
-  return Math.ceil(floatDiff)
+const toQuoteValues = (totals: Totals): QuoteValues => ({ usd: totals.usd, cad: totals.cad })
+
+const getChartData = (labels: string[], data: number[] | QuoteValues[], borderColor: string): ChartData => ({
+  isMultiQuote: data.length > 0 && typeof data[0] !== 'number',
+  labels,
+  datasets: [{ data, borderColor }]
+})
+
+/** The timezone to group payments by: the given one if it is a known zone, else UTC. */
+const resolveTimezone = (timezone?: string): string => {
+  return timezone !== undefined && timezone !== '' && moment.tz.zone(timezone) !== null ? timezone : 'UTC'
 }
 
-export const getButtonPaymentData = (n: number, periodString: string, paymentList: Payment[]): PaymentDataByButton => {
-  const buttonPaymentData: PaymentDataByButton = {}
-  const lowerThreshold = moment().startOf('day').subtract(n, periodString as DurationInputArg2)
-  const upperThreshold = moment().endOf('day')
-  const periodPaymentList = filterLastPayments(lowerThreshold, upperThreshold, paymentList)
-
-  for (const p of periodPaymentList) {
-    p.buttonDisplayDataList.forEach(b => {
-      const prev = Object.keys(buttonPaymentData).find(r => buttonPaymentData[r].displayData.id === b.id)
-      const prevObj = prev !== undefined ? buttonPaymentData[prev] : undefined
-      if (prevObj === undefined) {
-        const newEntry: ButtonData = {
-          displayData: {
-            ...b,
-            isXec: p.networkId === XEC_NETWORK_ID,
-            isBch: p.networkId === BCH_NETWORK_ID,
-            lastPayment: p.timestamp
-          },
-          total: {
-            payments: 1,
-            revenue: p.values
-          }
-        }
-        buttonPaymentData[b.id] = newEntry
-        return
-      }
-      prevObj.total.payments += 1
-      prevObj.total.revenue = sumQuoteValues(prevObj.total.revenue, p.values)
-      prevObj.displayData.isXec = prevObj.displayData.isXec === true || (p.networkId === XEC_NETWORK_ID)
-      prevObj.displayData.isBch = prevObj.displayData.isBch === true || (p.networkId === BCH_NETWORK_ID)
-      const lastPayment = prevObj.displayData.lastPayment as number
-      prevObj.displayData.lastPayment = lastPayment < p.timestamp ? p.timestamp : lastPayment
-    })
-  }
-  return buttonPaymentData
+// An address's totals for each of the days and months the dashboard covers.
+interface AddressSeries {
+  days: Totals[]
+  months: Totals[]
 }
 
-export const sumQuoteValues = function (a: QuoteValues, b: QuoteValues): QuoteValues {
-  return {
-    usd: (new Prisma.Decimal(a.usd)).plus(new Prisma.Decimal(b.usd)),
-    cad: (new Prisma.Decimal(a.cad)).plus(new Prisma.Decimal(b.cad))
-  }
-}
+/**
+ * Period data for the last `count` entries of the day or month series: the
+ * charts add up every address once, the leaderboard adds up each button's
+ * addresses (so an address on two buttons counts for both).
+ */
+const buildPeriodData = (
+  buttons: PaybuttonWithAddresses[],
+  seriesByAddressId: Map<string, AddressSeries>,
+  kind: keyof AddressSeries,
+  count: number,
+  labels: string[]
+): PeriodData => {
+  const periodOf = (series: AddressSeries): Totals[] => count === 0 ? [] : series[kind].slice(-count)
 
-export const sumPaymentsValue = function (paymentList: Payment[]): QuoteValues {
-  const ret: QuoteValues = {
-    usd: new Prisma.Decimal(0),
-    cad: new Prisma.Decimal(0)
+  const chartTotals = Array.from({ length: count }, emptyTotals)
+  for (const series of seriesByAddressId.values()) {
+    periodOf(series).forEach((totals, i) => addTotals(chartTotals[i], totals))
   }
 
-  for (const p of paymentList) {
-    ret.usd = ret.usd.plus(p.values.usd)
-    ret.cad = ret.cad.plus(p.values.cad)
-  }
-  return ret
-}
-
-const generateDashboardDataFromStream = async function (
-  paymentStream: AsyncGenerator<Payment>,
-  nMonthsTotal: number,
-  borderColor: ChartColor,
-  timezone: string,
-  paybuttonIds?: string[]
-): Promise<DashboardData> {
-  const revenueAccumulators = createRevenueAccumulators(nMonthsTotal)
-  const paymentCounters = createPaymentCounters(nMonthsTotal)
-  const buttonDataAccumulators = createButtonDataAccumulators()
-
-  const today = moment().startOf('day')
-  const thisYear = today.year()
-  const thisMonth = today.month()
-  const monthStart = moment().startOf('month')
-  const thresholds = createThresholds(today, monthStart, nMonthsTotal)
-
-  // Process all payments
-  for await (const payment of paymentStream) {
-    const paymentTime = moment.tz(payment.timestamp * 1000, timezone)
-    const paymentYear = paymentTime.year()
-    const paymentMonth = paymentTime.month()
-    const paymentWeekDay = paymentTime.day()
-    const paymentYearDay = paymentTime.dayOfYear()
-    const yearModBase = paymentTime.isLeapYear() ? 366 : 365
-
-    // Process button data and assign to relevant periods
-    payment.buttonDisplayDataList.forEach((button) => {
-      if (paybuttonIds !== undefined && paybuttonIds.length > 0) {
-        if (paybuttonIds.includes(button.id)) {
-          processButtonData(button, payment, paymentTime, buttonDataAccumulators, thresholds)
-        }
-      } else {
-        processButtonData(button, payment, paymentTime, buttonDataAccumulators, thresholds)
-      }
-    })
-
-    // Accumulate period data
-    const periods = ['thirtyDays', 'sevenDays', 'year', 'all'] as const
-    for (const period of periods) {
-      if (paymentTime.isSameOrAfter(thresholds[period])) {
-        let index = -1
-
-        if (period === 'sevenDays') {
-          index = ((today.day() - paymentWeekDay) + 7) % 7
-        } else if (period === 'thirtyDays') {
-          index = ((today.dayOfYear() - paymentYearDay) + yearModBase) % yearModBase
-        } else if (period === 'year' || period === 'all') {
-          index = (thisMonth - paymentMonth) + 12 * (thisYear - paymentYear)
-        }
-
-        if (index >= 0 && index < revenueAccumulators[period].length) {
-          if (paybuttonIds !== undefined && paybuttonIds.length > 0) {
-            const paymentButtonIds = payment.buttonDisplayDataList.map(b => b.id)
-            if (paymentButtonIds.some(item => paybuttonIds.includes(item))) {
-              revenueAccumulators[period][index] = sumQuoteValues(revenueAccumulators[period][index], payment.values)
-              paymentCounters[period][index] += 1
-            }
-          } else {
-            revenueAccumulators[period][index] = sumQuoteValues(revenueAccumulators[period][index], payment.values)
-            paymentCounters[period][index] += 1
-          }
-        }
+  const buttonData: PaymentDataByButton = {}
+  for (const button of buttons) {
+    const buttonTotals = emptyTotals()
+    let isXec = false
+    let isBch = false
+    for (const { address } of button.addresses) {
+      const series = seriesByAddressId.get(address.id)
+      if (series === undefined) continue
+      const addressTotals = sumTotals(periodOf(series))
+      if (addressTotals.payments === 0) continue
+      addTotals(buttonTotals, addressTotals)
+      isXec = isXec || address.networkId === XEC_NETWORK_ID
+      isBch = isBch || address.networkId === BCH_NETWORK_ID
+    }
+    if (buttonTotals.payments === 0) continue
+    buttonData[button.id] = {
+      displayData: {
+        name: button.name,
+        id: button.id,
+        providerUserId: button.providerUserId,
+        isXec,
+        isBch,
+        lastPayment: buttonTotals.lastPayment
+      },
+      total: {
+        revenue: toQuoteValues(buttonTotals),
+        payments: buttonTotals.payments
       }
     }
   }
 
-  reverseAccumulators(revenueAccumulators, paymentCounters)
+  const periodTotals = sumTotals(chartTotals)
+  return {
+    revenue: getChartData(labels, chartTotals.map(toQuoteValues), CHART_COLORS.revenue),
+    payments: getChartData(labels, chartTotals.map(totals => totals.payments), CHART_COLORS.payments),
+    totalRevenue: toQuoteValues(periodTotals),
+    totalPayments: periodTotals.payments,
+    buttons: buttonData
+  }
+}
 
-  // Generate PeriodData for each period
-  const thirtyDays = createPeriodData(
-    30,
-    'days',
-    revenueAccumulators.thirtyDays,
-    paymentCounters.thirtyDays,
-    buttonDataAccumulators.thirtyDays,
-    borderColor.revenue,
-    borderColor.payments
+/**
+ * Builds the user's dashboard from their addresses' payment summaries. Days
+ * and months are the ones of `timezone`. If any of the addresses' summaries is
+ * stale, its rebuild is started in the background and the data (built from
+ * what there is) is flagged with `cacheRebuilding`.
+ */
+export const generateDashboardData = async (userId: string, timezone: string, paybuttonIds?: string[]): Promise<DashboardData> => {
+  const filtered = paybuttonIds !== undefined && paybuttonIds.length > 0
+  const userButtons = await fetchPaybuttonArrayByUserId(userId)
+  const buttons = filtered ? userButtons.filter(button => paybuttonIds.includes(button.id)) : userButtons
+  const addressIds = [...new Set(buttons.flatMap(button => button.addresses.map(conn => conn.address.id)))]
+
+  const staleAddressIds = await fetchStalePaymentSummaryAddressIds(addressIds)
+  if (staleAddressIds.length > 0) {
+    void rebuildPaymentSummaries(staleAddressIds)
+  }
+
+  const today = moment.tz(timezone).startOf('day')
+  const thisMonth = moment.tz(timezone).startOf('month')
+  const oldestBucket = await fetchOldestPaymentSummaryBucket(addressIds)
+  // Months from the oldest payment's to the current one, for the "All" period.
+  const allMonthsCount = oldestBucket === undefined
+    ? 0
+    : Math.max(1, thisMonth.diff(moment.tz(oldestBucket * 1000, timezone).startOf('month'), 'months') + 1)
+  const monthsCount = Math.max(allMonthsCount, MONTHS_IN_YEAR)
+
+  const days = Array.from({ length: THIRTY_DAYS }, (_, i) => today.clone().subtract(THIRTY_DAYS - 1 - i, 'days'))
+  const months = Array.from({ length: monthsCount }, (_, i) => thisMonth.clone().subtract(monthsCount - 1 - i, 'months'))
+
+  const seriesByAddressId = new Map<string, AddressSeries>()
+  const rows = await fetchPaymentSummaryTotals(addressIds, days.map(day => day.unix()), months.map(month => month.unix()))
+  for (const row of rows) {
+    let series = seriesByAddressId.get(row.addressId)
+    if (series === undefined) {
+      series = {
+        days: Array.from({ length: THIRTY_DAYS }, emptyTotals),
+        months: Array.from({ length: monthsCount }, emptyTotals)
+      }
+      seriesByAddressId.set(row.addressId, series)
+    }
+    addTotals(series.months[row.monthIndex], row)
+    if (row.dayIndex !== undefined) addTotals(series.days[row.dayIndex], row)
+  }
+
+  const dayLabels = days.map(day => day.format('M/D'))
+  const thirtyDays = buildPeriodData(buttons, seriesByAddressId, 'days', THIRTY_DAYS, dayLabels)
+  const sevenDays = buildPeriodData(buttons, seriesByAddressId, 'days', SEVEN_DAYS, dayLabels.slice(-SEVEN_DAYS))
+  const year = buildPeriodData(
+    buttons, seriesByAddressId, 'months', MONTHS_IN_YEAR,
+    months.slice(-MONTHS_IN_YEAR).map(month => month.format('MMM'))
   )
-
-  const sevenDays = createPeriodData(
-    7,
-    'days',
-    revenueAccumulators.sevenDays,
-    paymentCounters.sevenDays,
-    buttonDataAccumulators.sevenDays,
-    borderColor.revenue,
-    borderColor.payments
-  )
-
-  const year = createPeriodData(
-    12,
-    'months',
-    revenueAccumulators.year,
-    paymentCounters.year,
-    buttonDataAccumulators.year,
-    borderColor.revenue,
-    borderColor.payments,
-    'MMM'
-  )
-
-  const all = createPeriodData(
-    nMonthsTotal,
-    'months',
-    revenueAccumulators.all,
-    paymentCounters.all,
-    buttonDataAccumulators.all,
-    borderColor.revenue,
-    borderColor.payments,
-    'MMM YYYY'
+  const all = buildPeriodData(
+    buttons, seriesByAddressId, 'months', allMonthsCount,
+    allMonthsCount === 0 ? [] : months.slice(-allMonthsCount).map(month => month.format('MMM YYYY'))
   )
 
   return {
@@ -226,184 +192,48 @@ const generateDashboardDataFromStream = async function (
     total: {
       revenue: all.totalRevenue,
       payments: all.totalPayments,
-      buttons: Object.keys(buttonDataAccumulators.all).length
+      buttons: Object.keys(all.buttons).length
     },
-    filtered: paybuttonIds !== undefined && paybuttonIds.length > 0
-  }
-}
-
-interface PeriodRevenueAccumulators {
-  thirtyDays: QuoteValues[]
-  sevenDays: QuoteValues[]
-  year: QuoteValues[]
-  all: QuoteValues[]
-}
-
-function createRevenueAccumulators (nMonthsTotal: number): PeriodRevenueAccumulators {
-  return {
-    thirtyDays: Array(30).fill({ usd: new Prisma.Decimal(0), cad: new Prisma.Decimal(0) }),
-    sevenDays: Array(7).fill({ usd: new Prisma.Decimal(0), cad: new Prisma.Decimal(0) }),
-    year: Array(12).fill({ usd: new Prisma.Decimal(0), cad: new Prisma.Decimal(0) }),
-    all: Array(nMonthsTotal).fill({ usd: new Prisma.Decimal(0), cad: new Prisma.Decimal(0) })
-  }
-}
-
-interface PeriodPaymentCounters {
-  thirtyDays: number[]
-  sevenDays: number[]
-  year: number[]
-  all: number[]
-}
-
-function createPaymentCounters (nMonthsTotal: number): PeriodPaymentCounters {
-  return {
-    thirtyDays: Array(30).fill(0),
-    sevenDays: Array(7).fill(0),
-    year: Array(12).fill(0),
-    all: Array(nMonthsTotal).fill(0)
-  }
-}
-
-interface PeriodButtonDataAccumulators {
-  thirtyDays: PaymentDataByButton
-  sevenDays: PaymentDataByButton
-  year: PaymentDataByButton
-  all: PaymentDataByButton
-}
-
-function createButtonDataAccumulators (): PeriodButtonDataAccumulators {
-  return {
-    thirtyDays: {},
-    sevenDays: {},
-    year: {},
-    all: {}
-  }
-}
-
-interface PeriodThresholds {
-  thirtyDays: moment.Moment
-  sevenDays: moment.Moment
-  year: moment.Moment
-  all: moment.Moment
-}
-
-function createThresholds (today: moment.Moment, monthStart: moment.Moment, nMonthsTotal: number): PeriodThresholds {
-  return {
-    thirtyDays: today.clone().subtract(29, 'days'),
-    sevenDays: today.clone().subtract(6, 'days'),
-    year: monthStart.clone().subtract(11, 'months'),
-    all: monthStart.clone().subtract(nMonthsTotal - 1, 'months')
-  }
-}
-
-function processButtonData (
-  button: ButtonDisplayData,
-  payment: Payment,
-  paymentTime: moment.Moment,
-  buttonDataAccumulators: ReturnType<typeof createButtonDataAccumulators>,
-  thresholds: ReturnType<typeof createThresholds>
-): void {
-  const periods = ['thirtyDays', 'sevenDays', 'year', 'all'] as const
-  periods.forEach((period) => {
-    if (paymentTime.isSameOrAfter(thresholds[period])) {
-      if (buttonDataAccumulators[period][button.id] === undefined) {
-        buttonDataAccumulators[period][button.id] = {
-          displayData: {
-            ...button,
-            isXec: payment.networkId === XEC_NETWORK_ID,
-            isBch: payment.networkId === BCH_NETWORK_ID,
-            lastPayment: payment.timestamp
-          },
-          total: {
-            revenue: payment.values,
-            payments: 1
-          }
-        }
-      } else {
-        const buttonData = buttonDataAccumulators[period][button.id]
-        buttonData.total.revenue = sumQuoteValues(buttonData.total.revenue, payment.values)
-        buttonData.total.payments += 1
-        buttonData.displayData.lastPayment = Math.max(
-          buttonData.displayData.lastPayment ?? 0,
-          payment.timestamp
-        )
-      }
-    }
-  })
-}
-
-function reverseAccumulators (
-  revenueAccumulators: ReturnType<typeof createRevenueAccumulators>,
-  paymentCounters: ReturnType<typeof createPaymentCounters>
-): void {
-  Object.keys(revenueAccumulators).forEach((key) => {
-    revenueAccumulators[key as keyof typeof revenueAccumulators].reverse()
-    paymentCounters[key as keyof typeof paymentCounters].reverse()
-  })
-}
-
-function createPeriodData (
-  periodLength: number,
-  periodUnit: string,
-  revenueData: QuoteValues[],
-  paymentData: number[],
-  buttonData: PaymentDataByButton,
-  revenueColor: string,
-  paymentColor: string,
-  labelFormat = 'M/D'
-): PeriodData {
-  return {
-    revenue: getChartData(periodLength, periodUnit, revenueData, revenueColor, labelFormat),
-    payments: getChartData(periodLength, periodUnit, paymentData, paymentColor, labelFormat),
-    totalRevenue: revenueData.reduce(sumQuoteValues, { usd: new Prisma.Decimal(0), cad: new Prisma.Decimal(0) }),
-    totalPayments: paymentData.reduce((a, b) => a + b, 0),
-    buttons: buttonData
+    filtered,
+    ...(staleAddressIds.length > 0 ? { cacheRebuilding: true } : {})
   }
 }
 
 export const getUserDashboardData = async function (userId: string, timezone: string, paybuttonIds?: string[]): Promise<DashboardData> {
-  let dashboardData = await getCachedDashboardData(userId)
-  if ((paybuttonIds !== undefined && paybuttonIds.length > 0) ||
-    dashboardData?.filtered === true) {
-    dashboardData = null
+  const resolvedTimezone = resolveTimezone(timezone)
+  const filtered = paybuttonIds !== undefined && paybuttonIds.length > 0
+  if (!filtered) {
+    const cached = await getCachedDashboardData(userId, resolvedTimezone)
+    if (cached !== null) return cached
   }
-  if (dashboardData === null) {
-    console.log('[CACHE]: Recreating dashboard for user', userId)
-    const nMonthsTotal = await getNumberOfMonths(userId)
-    const paymentStream = getPaymentStream(userId)
-
-    const dashboardData = await generateDashboardDataFromStream(
-      paymentStream,
-      nMonthsTotal,
-      { revenue: '#66fe91', payments: '#669cfe' },
-      timezone,
-      paybuttonIds
-    )
-
-    const rebuilding = isBackgroundRebuildActive(userId)
-    if (rebuilding) {
-      dashboardData.cacheRebuilding = true
-    } else {
-      await cacheDashboardData(userId, dashboardData)
-    }
-    return dashboardData
+  const dashboardData = await generateDashboardData(userId, resolvedTimezone, paybuttonIds)
+  // Not while summaries are being rebuilt: the next request should pick up
+  // their progress instead of what was there a minute ago.
+  if (!filtered && dashboardData.cacheRebuilding !== true) {
+    await cacheDashboardData(userId, resolvedTimezone, dashboardData)
   }
   return dashboardData
 }
 
-export const cacheDashboardData = async (userId: string, dashboardData: DashboardData): Promise<void> => {
-  const key = getDashboardSummaryKey(userId)
-  const {
-    ...cachable
-  } = dashboardData
-  await redis.set(key, JSON.stringify(cachable))
+interface CachedDashboard {
+  timezone: string
+  dashboardData: DashboardData
 }
 
-export const getCachedDashboardData = async (userId: string): Promise<DashboardData | null> => {
+export const cacheDashboardData = async (userId: string, timezone: string, dashboardData: DashboardData): Promise<void> => {
+  const key = getDashboardSummaryKey(userId)
+  const cached: CachedDashboard = { timezone, dashboardData }
+  await redis.set(key, JSON.stringify(cached), 'EX', DASHBOARD_CACHE_TTL_SECONDS)
+}
+
+/** The user's cached dashboard, if there is one and it was built for this timezone. */
+export const getCachedDashboardData = async (userId: string, timezone: string): Promise<DashboardData | null> => {
   const key = getDashboardSummaryKey(userId)
   const dashboardString = await redis.get(key)
-  const dashboardData: DashboardData | null = (dashboardString === null) ? null : JSON.parse(dashboardString)
-  return dashboardData
+  if (dashboardString === null) return null
+  const cached: Partial<CachedDashboard> = JSON.parse(dashboardString)
+  if (cached.timezone !== timezone || cached.dashboardData === undefined) return null
+  return cached.dashboardData
 }
 
 export const clearDashboardCache = async (userId: string): Promise<void> => {
