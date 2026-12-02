@@ -27,7 +27,8 @@ jest.mock('constants/index', () => ({
   ...jest.requireActual('constants/index'),
   PAYMENT_SUMMARY_REBUILD_WINDOW_TXS: 3,
   PAYMENT_SUMMARY_REBUILD_CONCURRENCY: 1,
-  PAYMENT_SUMMARY_REBUILD_FAILURE_BACKOFF_MS: 500
+  PAYMENT_SUMMARY_REBUILD_FAILURE_BACKOFF_MS: 500,
+  PAYMENT_SUMMARY_AGED_REBUILD_RETRY_MS: 500
 }))
 
 const REBUILD_FAILURE_BACKOFF_MS = 500
@@ -436,6 +437,8 @@ describe('rebuilding payment summaries that have reached their maximum age', () 
     await expect(rebuildAgedPaymentSummaries()).resolves.toBe(1)
     expect((await totalsOf(addressB)).payments).toBe(2)
     expect((await totalsOf(addressA)).payments).toBe(1)
+    // The one that failed isn't picked again straight away, in anyone's place.
+    await expect(rebuildAgedPaymentSummaries()).resolves.toBe(0)
 
     await new Promise(resolve => setTimeout(resolve, REBUILD_FAILURE_BACKOFF_MS + 50))
     await expect(rebuildAgedPaymentSummaries()).resolves.toBe(1)

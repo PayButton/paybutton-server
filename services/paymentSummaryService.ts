@@ -6,6 +6,7 @@ import {
   N_OF_QUOTES,
   PAYMENT_SUMMARY_BUCKET_SECONDS,
   PAYMENT_SUMMARY_INSERT_BATCH_SIZE,
+  PAYMENT_SUMMARY_AGED_REBUILD_RETRY_MS,
   PAYMENT_SUMMARY_AGED_REBUILD_SPREAD_MS,
   PAYMENT_SUMMARY_INVALIDATION_BATCH_SIZE,
   PAYMENT_SUMMARY_MAX_AGE_MS,
@@ -488,29 +489,49 @@ export async function rebuildStalePaymentSummaries (): Promise<{ stale: number, 
   return { stale, built }
 }
 
+// When the rebuild of a summary that had reached its maximum age last failed.
+// Those are oldest and would otherwise be picked again by every pass, leaving
+// the ones after them waiting for as long as they keep failing.
+const agedRebuildFailedAt = new Map<string, number>()
+
 /**
  * Rebuilds the oldest of the payment summaries that haven't been rebuilt for
  * PAYMENT_SUMMARY_MAX_AGE_MS, though nothing marked them stale. They stay
  * marked as built meanwhile: they are presumably right, this is the safety net
  * for when they aren't. Each call (the jobs process makes one per rebuild pass)
  * takes only as many as spreads all the summaries over
- * PAYMENT_SUMMARY_AGED_REBUILD_SPREAD_MS. Returns how many it rebuilt.
+ * PAYMENT_SUMMARY_AGED_REBUILD_SPREAD_MS, so the age is when a summary becomes
+ * due, not a deadline. Returns how many it rebuilt.
  */
 export async function rebuildAgedPaymentSummaries (): Promise<number> {
   if (process.env.SKIP_CACHE_REBUILD !== undefined) return 0
+  const now = Date.now()
+  for (const [addressId, failedAt] of agedRebuildFailedAt) {
+    if (now - failedAt >= PAYMENT_SUMMARY_AGED_REBUILD_RETRY_MS) agedRebuildFailedAt.delete(addressId)
+  }
   const total = await prisma.addressPaymentSummaryState.count()
   const perPass = Math.max(1, Math.ceil(total * PAYMENT_SUMMARY_REBUILD_REPEAT_DELAY / PAYMENT_SUMMARY_AGED_REBUILD_SPREAD_MS))
+  const dueBefore = new Date(now - PAYMENT_SUMMARY_MAX_AGE_MS)
   const aged = await prisma.addressPaymentSummaryState.findMany({
-    where: { builtAt: { lt: new Date(Date.now() - PAYMENT_SUMMARY_MAX_AGE_MS) } },
+    where: {
+      builtAt: { lt: dueBefore },
+      addressId: { notIn: [...agedRebuildFailedAt.keys()] }
+    },
     orderBy: { builtAt: 'asc' },
     select: { addressId: true },
-    // More than it will take, so ones whose rebuild keeps failing don't hold
-    // up the ones after them.
-    take: perPass * 2 + 10
+    take: perPass
   })
-  const addressIds = aged.map(state => state.addressId).filter(id => !isRebuildBackedOff(id)).slice(0, perPass)
+  const addressIds = aged.map(state => state.addressId)
   if (addressIds.length === 0) return 0
   const rebuilt = await rebuildPaymentSummaries(addressIds, { evenIfBuilt: true })
+  if (rebuilt < addressIds.length) {
+    // Whichever are still due weren't rebuilt.
+    const stillDue = await prisma.addressPaymentSummaryState.findMany({
+      where: { addressId: { in: addressIds }, builtAt: { lt: dueBefore } },
+      select: { addressId: true }
+    })
+    stillDue.forEach(state => agedRebuildFailedAt.set(state.addressId, Date.now()))
+  }
   console.log(`[SUMMARY] Rebuilt ${rebuilt}/${addressIds.length} payment summaries that had reached their maximum age.`)
   return rebuilt
 }

@@ -241,6 +241,9 @@ export const PAYMENT_SUMMARY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 // Summaries that reach that age together (all of them, a week after the first
 // run) are rebuilt over this long rather than in one go.
 export const PAYMENT_SUMMARY_AGED_REBUILD_SPREAD_MS = 24 * 60 * 60 * 1000
+// How long one of those is left alone after its rebuild fails, so that the ones
+// that keep failing don't take the place of the others in every pass.
+export const PAYMENT_SUMMARY_AGED_REBUILD_RETRY_MS = 24 * 60 * 60 * 1000
 // A cached dashboard is dropped when one of its user's addresses gets a tx. The
 // TTL covers what doesn't: the day rolling over, today's prices changing and
 // stale summaries being rebuilt.
