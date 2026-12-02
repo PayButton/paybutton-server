@@ -242,36 +242,60 @@ export async function invalidatePaymentSummaries (selector: AddressSelector): Pr
   }
 }
 
+// Pending invalidations a retry pass has taken on and not yet applied. They
+// are moved here rather than just removed from the pending set, so a pass that
+// is cut short (the jobs process restarting) doesn't take them with it, and
+// rather than left in the pending set, so one recorded again while the pass
+// runs isn't removed along with the ones the pass covers.
+const CLAIMED_INVALIDATIONS_KEY = 'paymentSummaries:claimedInvalidations'
+
+const forEachBatch = async (members: string[], fn: (batch: string[]) => Promise<unknown>): Promise<void> => {
+  for (let i = 0; i < members.length; i += PAYMENT_SUMMARY_INVALIDATION_BATCH_SIZE) {
+    await fn(members.slice(i, i + PAYMENT_SUMMARY_INVALIDATION_BATCH_SIZE))
+  }
+}
+
 /**
  * Retries the invalidations that failed, in any process. Never throws: what
- * fails again stays recorded for the next call. Returns how many were pending.
+ * fails again stays recorded for the next call. Returns how many it took on.
  */
 export async function retryPendingPaymentSummaryInvalidations (): Promise<number> {
   let members: string[]
   try {
-    members = await redis.smembers(PENDING_INVALIDATIONS_KEY)
-    // Taken off the list before being retried, not after: one recorded again
-    // while the retry runs must not be removed along with the ones it covers.
-    if (members.length > 0) await redis.srem(PENDING_INVALIDATIONS_KEY, ...members)
+    const pending = await redis.smembers(PENDING_INVALIDATIONS_KEY)
+    await forEachBatch(pending, async batch => {
+      await redis.sadd(CLAIMED_INVALIDATIONS_KEY, ...batch)
+      await redis.srem(PENDING_INVALIDATIONS_KEY, ...batch)
+    })
+    // Including what an earlier pass claimed and didn't get to apply.
+    members = await redis.smembers(CLAIMED_INVALIDATIONS_KEY)
   } catch (err: any) {
     console.error(`[SUMMARY] Failed to read pending payment summary invalidations: ${String(err?.message ?? err)}`)
     return 0
   }
   if (members.length === 0) return 0
-  const withPrefix = (prefix: string): string[] =>
-    members.filter(member => member.startsWith(prefix)).map(member => member.slice(prefix.length))
-  const selectors: AddressSelector[] = members.includes('all')
-    ? ['all']
-    : [{ addressIds: withPrefix('id:') }, { addresses: withPrefix('address:') }]
-  for (const selector of selectors) {
+  const idMembers = members.filter(member => member.startsWith('id:'))
+  const addressMembers = members.filter(member => member.startsWith('address:'))
+  // Invalidating everything covers every other member.
+  const groups: Array<[selector: AddressSelector, members: string[]]> = members.includes('all')
+    ? [['all', members]]
+    : [
+        [{ addressIds: idMembers.map(member => member.slice('id:'.length)) }, idMembers],
+        [{ addresses: addressMembers.map(member => member.slice('address:'.length)) }, addressMembers]
+      ]
+  let applied = 0
+  for (const [selector, groupMembers] of groups) {
+    if (groupMembers.length === 0) continue
     try {
       await invalidatePaymentSummariesNow(selector)
+      await forEachBatch(groupMembers, async batch => await redis.srem(CLAIMED_INVALIDATIONS_KEY, ...batch))
+      applied += groupMembers.length
     } catch (err: any) {
-      console.error(`[SUMMARY] Retrying payment summary invalidations failed again: ${String(err?.message ?? err)}`)
-      await recordPendingInvalidation(selector)
+      // Left claimed, for the next pass.
+      console.error(`[SUMMARY] Retrying ${groupMembers.length} payment summary invalidations failed again: ${String(err?.message ?? err)}`)
     }
   }
-  console.log(`[SUMMARY] Retried ${members.length} pending payment summary invalidations.`)
+  console.log(`[SUMMARY] Applied ${applied}/${members.length} pending payment summary invalidations.`)
   return members.length
 }
 

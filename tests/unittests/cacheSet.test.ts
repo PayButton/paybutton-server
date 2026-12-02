@@ -2,7 +2,7 @@ import { CacheSet } from 'redis/index'
 import { clearBalanceCache } from 'redis/balanceCache'
 import { clearDashboardCache } from 'redis/dashboardCache'
 import { invalidatePaymentSummaries, refreshPaymentSummariesForTxs } from 'services/paymentSummaryService'
-import { fetchUsersForAddress, fetchUsersForAddresses } from 'services/userService'
+import { fetchUsersForAddresses } from 'services/userService'
 
 jest.mock('redis/balanceCache', () => ({
   clearBalanceCache: jest.fn(),
@@ -17,7 +17,6 @@ jest.mock('services/paymentSummaryService', () => ({
   refreshPaymentSummariesForTxs: jest.fn()
 }))
 jest.mock('services/userService', () => ({
-  fetchUsersForAddress: jest.fn(),
   fetchUsersForAddresses: jest.fn()
 }))
 
@@ -36,11 +35,14 @@ const callOrder = (...mocks: Array<[name: string, mock: unknown]>): string[] =>
 
 beforeEach(() => {
   jest.clearAllMocks()
-  ;(fetchUsersForAddress as jest.Mock).mockResolvedValue([{ id: 'user-1' }, { id: 'user-2' }])
   ;(fetchUsersForAddresses as jest.Mock).mockResolvedValue([{ id: 'user-1' }])
 })
 
 describe('CacheSet.txCreation', () => {
+  beforeEach(() => {
+    ;(fetchUsersForAddresses as jest.Mock).mockResolvedValue([{ id: 'user-1' }, { id: 'user-2' }])
+  })
+
   it('refreshes the summary where the tx is, then drops its users\' dashboards', async () => {
     await CacheSet.txCreation(tx('a', 1000))
 
@@ -67,6 +69,15 @@ describe('CacheSet.txCreation', () => {
     await CacheSet.txCreation(tx('a', 5000), 1000)
 
     expect((clearBalanceCache as jest.Mock).mock.calls.map(c => c[0])).toEqual(['ecash:a', 'ecash:a'])
+  })
+
+  it('still refreshes the summary and drops the dashboards when the balance can\'t be dropped', async () => {
+    ;(clearBalanceCache as jest.Mock).mockRejectedValueOnce(new Error('redis down'))
+
+    await expect(CacheSet.txCreation(tx('a', 1000))).rejects.toThrow('redis down')
+
+    expect(refreshPaymentSummariesForTxs).toHaveBeenCalledTimes(1)
+    expect(clearDashboardCache).toHaveBeenCalledTimes(2)
   })
 
   it('marks the address stale when the tx existed but where it was is unknown', async () => {

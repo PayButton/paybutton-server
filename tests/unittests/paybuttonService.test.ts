@@ -1,5 +1,6 @@
 import prisma from 'prisma-local/clientInstance'
 import * as paybuttonService from 'services/paybuttonService'
+import { CacheSet } from 'redis/index'
 import { prismaMock } from 'prisma-local/mockedClient'
 import { mockedPaybutton, mockedPaybuttonList, mockedNetwork, mockedWalletsOnUserProfile, mockedXECAddress } from '../mockedObjects'
 
@@ -56,6 +57,15 @@ describe('Create services', () => {
     const result = await paybuttonService.createPaybutton(createPaybuttonInput)
     expect(result.paybutton).toEqual(mockedPaybutton)
     expect(result.createdAddresses).toEqual([mockedPaybutton.addresses[0].address.address])
+
+    // Once the button is saved, a failure to clear the dashboard cache must not
+    // fail the creation: the caller still has to sync and subscribe its addresses.
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+    const clearCache = jest.spyOn(CacheSet, 'paybuttonCreation').mockRejectedValueOnce(new Error('redis down'))
+    const resultWithoutCacheClear = await paybuttonService.createPaybutton(createPaybuttonInput)
+    expect(clearCache).toHaveBeenCalledWith({ userId: 'mocked-uid' })
+    expect(resultWithoutCacheClear.paybutton).toEqual(mockedPaybutton)
+    jest.restoreAllMocks()
   })
 })
 

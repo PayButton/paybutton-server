@@ -213,7 +213,13 @@ export async function createPaybutton (values: CreatePaybuttonInput): Promise<Cr
   })
   // Once committed: a dashboard built before that wouldn't have the button,
   // and would be cached again after an earlier clear.
-  await CacheSet.paybuttonCreation({ userId: values.userId })
+  try {
+    await CacheSet.paybuttonCreation({ userId: values.userId })
+  } catch (err: any) {
+    // The button exists; failing here would stop the caller from syncing and
+    // subscribing its addresses. The cached dashboard expires by itself.
+    console.error(`[CACHE] Failed to clear the dashboard cache of user ${values.userId} after creating a paybutton: ${String(err?.message ?? err)}`)
+  }
   return result
 }
 

@@ -1,7 +1,7 @@
 import { AddressPaymentInfo } from 'services/addressService'
 import { invalidatePaymentSummaries, refreshPaymentSummariesForTxs, TxSummaryRef } from 'services/paymentSummaryService'
 import { TransactionsWithPaybuttonsAndPrices } from 'services/transactionService'
-import { fetchUsersForAddress, fetchUsersForAddresses } from 'services/userService'
+import { fetchUsersForAddresses } from 'services/userService'
 import { clearBalanceCache, getBalanceForAddress } from './balanceCache'
 import { clearDashboardCache, getUserDashboardData } from './dashboardCache'
 import { DashboardData } from './types'
@@ -59,16 +59,14 @@ export const CacheSet = {
         ...(previousTimestamp !== undefined ? [{ addressId: tx.addressId, timestamp: previousTimestamp }] : [])
       ])
     }
-    // Dropped rather than adjusted by the tx's amount: this also runs when a tx
-    // that is already counted changes (every tx is seen in the mempool and again
-    // in its block), and a balance computed meanwhile may or may not include it.
-    await clearBalanceCache(tx.address.address)
-    const users = await fetchUsersForAddress(tx.address.address)
-    await Promise.all(
-      users.map(async u => {
-        await clearDashboardCache(u.id)
-      })
-    )
+    await runAllSteps([
+      // Dropped rather than adjusted by the tx's amount: this also runs when a
+      // tx that is already counted changes (every tx is seen in the mempool and
+      // again in its block), and a balance computed meanwhile may or may not
+      // include it.
+      async () => await clearBalanceCache(tx.address.address),
+      async () => await clearDashboardsForAddresses([tx.address.address])
+    ])
   },
   // `updatedAddressIds` are the addresses that had existing txs changed (as
   // opposed to created): where those txs were before is not known here, so

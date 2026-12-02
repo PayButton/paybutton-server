@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client'
 import moment from 'moment-timezone'
 import prisma from 'prisma-local/clientInstance'
+import { redis } from 'redis/clientInstance'
 import { clearDashboardCache, getUserDashboardData } from 'redis/dashboardCache'
 import {
   fetchOldestPaymentSummaryBucket,
@@ -298,6 +299,17 @@ describe('marking payment summaries stale', () => {
     failAgain.mockRestore()
     await expect(retryPendingPaymentSummaryInvalidations()).resolves.toBe(1)
     expect(await fetchStalePaymentSummaryAddressIds([addressA, addressB])).toEqual([addressA, addressB])
+  })
+
+  it('picks up invalidations a retry pass took on but was stopped before applying', async () => {
+    await rebuildPaymentSummaries([addressA])
+    // What such a pass leaves behind: taken off the pending list, not yet applied.
+    await redis.sadd('paymentSummaries:claimedInvalidations', `id:${addressA}`)
+
+    await expect(retryPendingPaymentSummaryInvalidations()).resolves.toBe(1)
+
+    expect(await isStale(addressA)).toBe(true)
+    await expect(retryPendingPaymentSummaryInvalidations()).resolves.toBe(0)
   })
 
   it('rebuilds every stale or missing summary in one pass', async () => {
