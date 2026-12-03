@@ -2144,3 +2144,57 @@ describe('stale syncing flags', () => {
     })
   })
 })
+
+describe('ChronikBlockchainClient health', () => {
+  let client: any
+
+  beforeEach(async () => {
+    process.env.WS_AUTH_KEY = 'test-auth-key'
+    client = new ChronikBlockchainClient('ecash')
+    await client.waitForLatencyTest()
+    client.chronik = { blockchainInfo: jest.fn().mockResolvedValue({ tipHeight: 100, tipHash: 'h' }) }
+    client.chronikWSEndpoint = { ws: { readyState: 1 }, subs: { scripts: [] } }
+    jest.spyOn(console, 'log').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  it('reports the tip and the WS state', async () => {
+    const health = await client.getHealth(1000)
+    expect(health).toEqual({ tipHeight: 100, wsConnected: true, wsBlockHeight: 100 })
+  })
+
+  it('takes the tip as the WS baseline on the first check after connecting, then follows block messages', async () => {
+    await client.getHealth(1000)
+    client.chronik.blockchainInfo.mockResolvedValue({ tipHeight: 102, tipHash: 'h' })
+    expect((await client.getHealth(1000)).wsBlockHeight).toBe(100)
+
+    await client.processWsMessage({ type: 'Block', msgType: 'BLK_CONNECTED', blockHash: 'bh', blockHeight: 102 })
+    expect((await client.getHealth(1000)).wsBlockHeight).toBe(102)
+  })
+
+  it('reports the WS as disconnected and sets no baseline when the socket is not open', async () => {
+    client.chronikWSEndpoint = { ws: { readyState: 3 }, subs: { scripts: [] } }
+    expect(await client.getHealth(1000)).toEqual({ tipHeight: 100, wsConnected: false, wsBlockHeight: null })
+  })
+
+  it('forgets the WS block height when the WS (re)connects', async () => {
+    await client.getHealth(1000)
+    const endpoint = { waitForOpen: jest.fn().mockResolvedValue(undefined) }
+    client.wsHasConnected = false
+    await client.connectWsWithRetry(endpoint, client.wsGeneration)
+    expect(client.wsBlockHeight).toBeUndefined()
+  })
+
+  it('times out instead of hanging when chronik never answers', async () => {
+    client.chronik.blockchainInfo.mockReturnValue(new Promise(() => {}))
+    await expect(client.getHealth(20)).rejects.toThrow('timed out')
+  })
+
+  it('throws while the chronik client is not initialized yet', async () => {
+    client.chronik = undefined
+    await expect(client.getHealth(1000)).rejects.toThrow('not initialized')
+  })
+})
