@@ -6,6 +6,10 @@ body[data-theme='light'] {
   --secondary-text-color: #7f7f7f;
   --accent-color: #669cfe;
   --hover-accent-color: #417ded;
+  /* Text/icon colour on accent backgrounds, and a hover background that keeps
+     it readable (WCAG AA): #231f20 on #669cfe is 6.0:1, on #4f8bfb 5.0:1 */
+  --on-accent-color: #231f20;
+  --hover-accent-bg-color: #4f8bfb;
   --border-color: #231f20;
   --chart-line-color: #231f201f;
 }
@@ -17,6 +21,8 @@ body[data-theme='dark'] {
   --secondary-text-color: #cacaca;
   --accent-color: #669cfe;
   --hover-accent-color: #417ded;
+  --on-accent-color: #231f20;
+  --hover-accent-bg-color: #4f8bfb;
   --border-color: #8e8e8e;
   --chart-line-color: #87858635;
 }

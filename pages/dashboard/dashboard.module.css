@@ -107,11 +107,11 @@
 .active_btn:active,
 .active_btn:hover {
   filter: none !important;
-  color: #fff !important;
+  color: var(--on-accent-color) !important;
 }
 
 .toggle_btn:hover {
-  color: #fff !important;
+  color: var(--on-accent-color) !important;
   filter: none !important;
 }
 
@@ -198,6 +198,13 @@ body[data-theme='dark'] .show_filters_button img {
 
 .show_filters_button:hover {
   background-color: var(--accent-color);
+  border-color: var(--accent-color);
+  color: var(--on-accent-color);
+}
+
+/* The icon is dark; keep it dark on the accent background in dark mode too */
+body[data-theme='dark'] .show_filters_button:hover img {
+  filter: none;
 }
 
 .filters_ctn {
@@ -228,6 +235,7 @@ body[data-theme='dark'] .show_filters_button img {
 .active {
   background-color: var(--accent-color);
   border-color: var(--accent-color);
+  color: var(--on-accent-color);
 }
 
 .showfilters_ctn {
