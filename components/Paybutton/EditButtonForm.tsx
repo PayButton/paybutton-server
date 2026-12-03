@@ -1,7 +1,7 @@
 import React, { ReactElement, useState, useEffect } from 'react'
 import { PaybuttonWithAddresses } from 'services/paybuttonService'
 import { useForm } from 'react-hook-form'
-import { PaybuttonPOSTParameters, PaybuttonPATCHParameters } from 'utils/validators'
+import { PaybuttonPATCHParameters } from 'utils/validators'
 import Image from 'next/image'
 import style from '../Paybutton/paybutton.module.css'
 import s from '../Paybutton/paybutton-detail.module.css'
@@ -11,14 +11,24 @@ import axios from 'axios'
 import Router from 'next/router'
 import config from 'config'
 import Button from 'components/Button'
+import { WalletWithAddressesWithPaybuttons } from 'services/walletService'
 
 interface IProps {
   paybutton: PaybuttonWithAddresses
   refreshPaybutton: Function
 }
 
+// The wallet all of the button's addresses belong to, or '' if they are
+// spread across wallets (or belong to none).
+export const getPaybuttonWalletId = (paybutton: PaybuttonWithAddresses, wallets: WalletWithAddressesWithPaybuttons[]): string => {
+  const walletIds = new Set(paybutton.addresses.map(conn =>
+    wallets.find(w => w.userAddresses.some(ua => ua.addressId === conn.address.id))?.id ?? ''
+  ))
+  return walletIds.size === 1 ? [...walletIds][0] : ''
+}
+
 export default function EditButtonForm ({ paybutton, refreshPaybutton }: IProps): ReactElement {
-  const { register, handleSubmit, reset, setValue } = useForm<PaybuttonPOSTParameters>()
+  const { register, handleSubmit, reset, setValue } = useForm<PaybuttonPATCHParameters>()
   const [disableSubmit, setDisableSubmit] = useState(false)
   const [modal, setModal] = useState(false)
   const [deleteModal, setDeleteModal] = useState(false)
@@ -28,6 +38,9 @@ export default function EditButtonForm ({ paybutton, refreshPaybutton }: IProps)
   const [url, setURL] = useState(paybutton.url)
   const [description, setDescription] = useState(paybutton.description)
   const [addresses, setAddresses] = useState(paybutton.addresses.map((conn) => conn.address.address).join('\n'))
+  const [wallets, setWallets] = useState<WalletWithAddressesWithPaybuttons[]>([])
+  const [currentWalletId, setCurrentWalletId] = useState('')
+  const [walletId, setWalletId] = useState('')
 
   useEffect(() => {
     setModal(false)
@@ -37,6 +50,19 @@ export default function EditButtonForm ({ paybutton, refreshPaybutton }: IProps)
 
   useEffect(() => {
     setError('')
+    if (!modal) return
+    void (async () => {
+      try {
+        const res = await axios.get<Array<{ wallet: WalletWithAddressesWithPaybuttons }>>(`/api/wallets?userId=${paybutton.providerUserId}`)
+        const walletList = res.data.map(w => w.wallet)
+        const buttonWalletId = getPaybuttonWalletId(paybutton, walletList)
+        setWallets(walletList)
+        setCurrentWalletId(buttonWalletId)
+        setWalletId(buttonWalletId)
+      } catch (err: any) {
+        console.error('Failed to fetch wallets:', err)
+      }
+    })()
   }, [modal])
 
   async function onSubmit (params: PaybuttonPATCHParameters): Promise<void> {
@@ -44,6 +70,8 @@ export default function EditButtonForm ({ paybutton, refreshPaybutton }: IProps)
     if (params.name === '' || params.name === undefined) {
       params.name = paybutton.name
     }
+    // Only move the addresses to another wallet if the user picked a new one
+    params.walletId = walletId !== '' && walletId !== currentWalletId ? walletId : undefined
     try {
       void await axios.patch(`/api/paybutton/${paybutton.id}`, params)
       refreshPaybutton()
@@ -80,6 +108,18 @@ export default function EditButtonForm ({ paybutton, refreshPaybutton }: IProps)
               <form onSubmit={(e) => { void handleSubmit(onSubmit)(e) }} method='post'>
                 <label htmlFor='name'>Name*</label>
                 <input {...register('name')} type='text' id='name' name='name' placeholder={paybutton.name} value={name} onChange={(e) => { setValue('name', e.target.value); setName(e.target.value) }} autoFocus/>
+                <label htmlFor='wallet'>Wallet</label>
+                <select id='wallet' name='wallet' value={walletId} onChange={(e) => setWalletId(e.target.value)} disabled={wallets.length === 0}>
+                  {currentWalletId === '' && (
+                    <option value=''>{wallets.length === 0 ? 'Loading wallets...' : 'Select a wallet'}</option>
+                  )}
+                  {wallets.map((w) =>
+                    <option key={w.id} value={w.id}>
+                      {w.name}
+                    </option>
+                  )}
+                </select>
+                <div className={style.tip}>Moves all of this button&apos;s addresses to the selected wallet, including addresses also used by other buttons</div>
                 <label className={style.labelMargin} htmlFor='addresses'>
                   Addresses*
                 </label>
