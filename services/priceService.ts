@@ -395,6 +395,47 @@ export async function fetchPricesForNetworkAndTimestamp (
   return await getPrices()
 }
 
+/**
+ * Prices of the day nearest to the given timestamp that has them, at most
+ * `maxDistanceDays` days away (before or after; ties go to the earlier day).
+ * The current prices (timestamp 0) are not considered. Both quotes come from the
+ * same day. Meant as a fallback for when the day of the timestamp has no prices.
+ */
+export async function fetchNearestPricesForNetworkAndTimestamp (
+  networkId: number,
+  timestamp: number,
+  maxDistanceDays: number,
+  prismaTx: Prisma.TransactionClient = prisma
+): Promise<AllPrices> {
+  const day = flattenTimestamp(timestamp)
+  const maxDistance = maxDistanceDays * 24 * 60 * 60
+  const where = { networkId, quoteId: USD_QUOTE_ID }
+  const [before, after] = await Promise.all([
+    prismaTx.price.findFirst({
+      where: { ...where, timestamp: { gt: 0, gte: day - maxDistance, lte: day } },
+      orderBy: { timestamp: 'desc' }
+    }),
+    prismaTx.price.findFirst({
+      where: { ...where, timestamp: { gt: day, lte: day + maxDistance } },
+      orderBy: { timestamp: 'asc' }
+    })
+  ])
+  let usd = before ?? after
+  if (before !== null && after !== null && after.timestamp - day < day - before.timestamp) {
+    usd = after
+  }
+  if (usd === null) {
+    throw new Error(RESPONSE_MESSAGES.NO_PRICES_FOUND_404(networkId, day).message)
+  }
+  const cad = await prismaTx.price.findUnique({
+    where: { Price_timestamp_quoteId_networkId_unique_constraint: { quoteId: CAD_QUOTE_ID, networkId, timestamp: usd.timestamp } }
+  })
+  if (cad === null) {
+    throw new Error(RESPONSE_MESSAGES.NO_PRICES_FOUND_404(networkId, usd.timestamp).message)
+  }
+  return { cad, usd }
+}
+
 async function renewPricesForTimestamp (timestamp: number): Promise<boolean> {
   try {
     const xecPrice = await getPriceForDayAndNetworkTicker(moment(timestamp * 1000), NETWORK_TICKERS.ecash)

@@ -85,3 +85,65 @@ describe('fetchAndStoreMissingPrices', () => {
     expect(axiosGet).not.toHaveBeenCalled()
   })
 })
+
+describe('fetchNearestPricesForNetworkAndTimestamp', () => {
+  const day = moment.utc('2026-08-03').unix()
+  const oneDay = 24 * 60 * 60
+  const usdAt = (timestamp: number): any => ({ ...mockedUSDPrice, timestamp })
+  const cadAt = (timestamp: number): any => ({ ...mockedCADPrice, timestamp })
+
+  beforeEach(() => {
+    prisma.price.findFirst = prismaMock.price.findFirst
+    prisma.price.findUnique = prismaMock.price.findUnique
+    prismaMock.price.findUnique.mockImplementation((async (args: any) =>
+      cadAt(args.where.Price_timestamp_quoteId_networkId_unique_constraint.timestamp)) as any)
+  })
+
+  afterEach(() => {
+    prismaMock.price.findFirst.mockReset()
+    prismaMock.price.findUnique.mockReset()
+  })
+
+  it('looks within the window on both sides, ignoring the current price', async () => {
+    prismaMock.price.findFirst.mockResolvedValue(null)
+    await expect(priceService.fetchNearestPricesForNetworkAndTimestamp(XEC_NETWORK_ID, day + 3600, 2))
+      .rejects.toThrow('Prices not found')
+    expect(prismaMock.price.findFirst).toHaveBeenCalledWith({
+      where: { networkId: XEC_NETWORK_ID, quoteId: USD_QUOTE_ID, timestamp: { gt: 0, gte: day - 2 * oneDay, lte: day } },
+      orderBy: { timestamp: 'desc' }
+    })
+    expect(prismaMock.price.findFirst).toHaveBeenCalledWith({
+      where: { networkId: XEC_NETWORK_ID, quoteId: USD_QUOTE_ID, timestamp: { gt: day, lte: day + 2 * oneDay } },
+      orderBy: { timestamp: 'asc' }
+    })
+  })
+
+  it('uses the previous day when there is no later one', async () => {
+    prismaMock.price.findFirst
+      .mockResolvedValueOnce(usdAt(day - oneDay))
+      .mockResolvedValueOnce(null)
+    const prices = await priceService.fetchNearestPricesForNetworkAndTimestamp(XEC_NETWORK_ID, day, 3)
+    expect(prices.usd.timestamp).toBe(day - oneDay)
+    expect(prices.cad.timestamp).toBe(day - oneDay)
+  })
+
+  it('uses the closest day, preferring the earlier one on a tie', async () => {
+    prismaMock.price.findFirst
+      .mockResolvedValueOnce(usdAt(day - 2 * oneDay))
+      .mockResolvedValueOnce(usdAt(day + oneDay))
+    expect((await priceService.fetchNearestPricesForNetworkAndTimestamp(XEC_NETWORK_ID, day, 3)).usd.timestamp).toBe(day + oneDay)
+
+    prismaMock.price.findFirst
+      .mockResolvedValueOnce(usdAt(day - oneDay))
+      .mockResolvedValueOnce(usdAt(day + oneDay))
+    expect((await priceService.fetchNearestPricesForNetworkAndTimestamp(XEC_NETWORK_ID, day, 3)).usd.timestamp).toBe(day - oneDay)
+  })
+
+  it('throws if the chosen day has no CAD price', async () => {
+    prismaMock.price.findFirst
+      .mockResolvedValueOnce(usdAt(day - oneDay))
+      .mockResolvedValueOnce(null)
+    prismaMock.price.findUnique.mockResolvedValue(null)
+    await expect(priceService.fetchNearestPricesForNetworkAndTimestamp(XEC_NETWORK_ID, day, 3)).rejects.toThrow('Prices not found')
+  })
+})
