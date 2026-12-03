@@ -34,13 +34,6 @@ export interface TransactionDetails {
   }
 }
 
-export interface ChronikHealth {
-  tipHeight: number
-  wsConnected: boolean
-  // Newest block height seen over the chronik WebSocket, null if not known yet.
-  wsBlockHeight: number | null
-}
-
 export interface SubbedAddressesLog {
   [k: string]: string[]
 }

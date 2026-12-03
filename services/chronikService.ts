@@ -1,6 +1,6 @@
 import { BlockInfo, ChronikClient, ConnectionStrategy, ScriptUtxo, Tx, WsConfig, WsEndpoint, WsMsgClient, WsSubScriptClient } from 'chronik-client'
 import { encodeCashAddress, decodeCashAddress } from 'ecashaddrjs'
-import { AddressWithTransaction, BlockchainInfo, TransactionDetails, ProcessedMessages, SubbedAddressesLog, SyncAndSubscriptionReturn, SubscriptionReturn, SimpleBlockInfo, ChronikHealth } from 'types/chronikTypes'
+import { AddressWithTransaction, BlockchainInfo, TransactionDetails, ProcessedMessages, SubbedAddressesLog, SyncAndSubscriptionReturn, SubscriptionReturn, SimpleBlockInfo } from 'types/chronikTypes'
 import { CHRONIK_MESSAGE_CACHE_DELAY, RESPONSE_MESSAGES, XEC_TIMESTAMP_THRESHOLD, XEC_NETWORK_ID, BCH_NETWORK_ID, BCH_TIMESTAMP_THRESHOLD, CHRONIK_FETCH_N_TXS_PER_PAGE, KeyValueT, NETWORK_IDS_FROM_SLUGS, SOCKET_MESSAGES, NETWORK_IDS, NETWORK_TICKERS, MainNetworkSlugsType, MAX_MEMPOOL_TXS_TO_PROCESS_AT_A_TIME, MAX_CONFIRMED_TXS_TO_PROCESS_AT_A_TIME, MEMPOOL_PROCESS_DELAY, CONFIRMED_TX_PROCESS_DELAY, CHRONIK_INITIALIZATION_DELAY, CHRONIK_SYNCING_WAIT_TIMEOUT_MS, LATENCY_TEST_CHECK_DELAY, INITIAL_ADDRESS_SYNC_FETCH_CONCURRENTLY, TX_EMIT_BATCH_SIZE, DB_COMMIT_BATCH_SIZE, MAX_TXS_PER_ADDRESS, TX_BATCH_POLLING_DELAY, SLOW_ADDRESS_SYNC_LOG_THRESHOLD, SLOWEST_ADDRESSES_TO_LOG, CHRONIK_HTTP_MAX_TRIES, CHRONIK_HTTP_BASE_DELAY_MS, CHRONIK_WS_BASE_DELAY_MS, CHRONIK_WS_MAX_DELAY_MS } from 'constants/index'
 import { productionAddresses } from 'prisma-local/seeds/addresses'
 import prisma from 'prisma-local/clientInstance'
@@ -32,6 +32,7 @@ import { getAddressPrefix, satoshisToUnit } from 'utils/index'
 import { fetchAddressesArray, fetchAllAddressesForNetworkId, getEarliestUnconfirmedTxTimestampForAddress, getLatestConfirmedTxTimestampForAddress, setSyncing, setSyncingBatch, updateLastSynced } from './addressService'
 import * as ws from 'ws'
 import { BroadcastTxData } from 'ws-service/types'
+import { withTimeout } from 'utils/timeout'
 import config from 'config'
 import { SyncProgressTracker } from 'redis/syncProgress'
 import io, { Socket } from 'socket.io-client'
@@ -42,10 +43,6 @@ import { appendTxsToFile } from 'prisma-local/seeds/transactions'
 import { PHASE_PRODUCTION_BUILD } from 'next/dist/shared/lib/constants'
 import { AddressType } from 'ecashaddrjs/dist/types'
 import { DecimalJsLike } from '@prisma/client/runtime/library'
-import { withTimeout } from 'utils/timeout'
-
-// WebSocket.readyState value for an open connection.
-const WS_READY_STATE_OPEN = 1
 
 const decoder = new TextDecoder()
 
@@ -132,6 +129,16 @@ interface FetchedTxsBatch {
   phase: FetchBatchPhase
   chronikTxs: ChronikTxWithAddress[]
   addressesSynced: string[]
+}
+
+// WebSocket.readyState value for an open connection.
+const WS_READY_STATE_OPEN = 1
+
+export interface ChronikHealth {
+  tipHeight: number
+  wsConnected: boolean
+  // Newest block height seen over the chronik WebSocket, null if not known yet.
+  wsBlockHeight: number | null
 }
 
 export class ChronikBlockchainClient {
@@ -227,12 +234,12 @@ export class ChronikBlockchainClient {
         await endpoint.waitForOpen()
         if (!this.isCurrentWs(generation)) return
         console.log(`${this.CHRONIK_MSG_PREFIX}: WebSocket connected.`)
-        // Blocks announced while it was down never arrive, so start counting afresh.
-        this.wsBlockHeight = undefined
         if (this.wsHasConnected) {
           void this.backfillAfterReconnect()
         }
         this.wsHasConnected = true
+        // Blocks announced while it was down never arrive, so start counting afresh.
+        this.wsBlockHeight = undefined
         return
       } catch (err: any) {
         const delay = Math.min(baseDelay * Math.pow(2, Math.min(attempt - 1, 16)), CHRONIK_WS_MAX_DELAY_MS)
