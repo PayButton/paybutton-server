@@ -1204,45 +1204,46 @@ export async function markTransactionsOrphaned (hash: string): Promise<void> {
   })
 }
 
-export async function markTransactionConfirmed (hash: string, timestamp: number): Promise<void> {
-  await prisma.transaction.updateMany({
-    where: {
-      hash
-    },
-    data: {
-      confirmed: true,
-      timestamp
-    }
-  })
+export interface UnconfirmedTransactionToRecheck {
+  hash: string
+  networkId: number
+  // Earliest timestamp among the tx's rows: when it was first seen.
+  timestamp: number
 }
 
-const includeAddressNetwork = {
-  address: {
-    select: {
-      networkId: true,
-      address: true
-    }
-  }
-}
-
-const transactionWithAddressNetwork = Prisma.validator<Prisma.TransactionDefaultArgs>()(
-  { include: includeAddressNetwork }
-)
-
-export type TransactionWithAddressNetwork = Prisma.TransactionGetPayload<typeof transactionWithAddressNetwork>
-
-export async function fetchUnconfirmedNonOrphanedTransactions (): Promise<TransactionWithAddressNetwork[]> {
-  const oneWeekAgo = Math.floor(Date.now() / 1000) - (7 * 24 * 60 * 60)
-  return await prisma.transaction.findMany({
+/**
+ * Txs stored as unconfirmed and not orphaned, first seen at or before
+ * `seenBefore` (unix seconds), oldest first and one entry per tx: a tx is
+ * stored once per address of ours it touches, and only needs one chronik
+ * lookup. At most `limit` rows are read, so at most that many txs returned.
+ */
+export async function fetchUnconfirmedTransactionsToRecheck (
+  seenBefore: number,
+  limit: number
+): Promise<UnconfirmedTransactionToRecheck[]> {
+  const rows = await prisma.transaction.findMany({
     where: {
       confirmed: false,
       orphaned: false,
-      timestamp: {
-        gte: oneWeekAgo
-      }
+      timestamp: { lte: seenBefore }
     },
-    include: includeAddressNetwork
+    select: {
+      hash: true,
+      timestamp: true,
+      address: { select: { networkId: true } }
+    },
+    orderBy: { timestamp: 'asc' },
+    take: limit
   })
+
+  const byTx = new Map<string, UnconfirmedTransactionToRecheck>()
+  for (const row of rows) {
+    const key = `${row.address.networkId}:${row.hash}`
+    if (!byTx.has(key)) { // rows are oldest first
+      byTx.set(key, { hash: row.hash, networkId: row.address.networkId, timestamp: row.timestamp })
+    }
+  }
+  return [...byTx.values()]
 }
 
 export async function fetchAllTransactionsWithIrregularPrices (): Promise<Array<PriceLinkableTransaction & { address: { address: string } }>> {

@@ -987,3 +987,37 @@ describe('invalidateCachesForAddresses', () => {
     errorSpy.mockRestore()
   })
 })
+
+describe('fetchUnconfirmedTransactionsToRecheck', () => {
+  it('queries unconfirmed, non-orphaned txs seen before the cutoff, oldest first, capped', async () => {
+    prismaMock.transaction.findMany.mockResolvedValue([])
+    prisma.transaction.findMany = prismaMock.transaction.findMany
+
+    await transactionService.fetchUnconfirmedTransactionsToRecheck(1000, 50)
+
+    expect(prismaMock.transaction.findMany).toHaveBeenCalledWith({
+      where: { confirmed: false, orphaned: false, timestamp: { lte: 1000 } },
+      select: { hash: true, timestamp: true, address: { select: { networkId: true } } },
+      orderBy: { timestamp: 'asc' },
+      take: 50
+    })
+  })
+
+  it('returns one entry per tx and network, with its earliest timestamp', async () => {
+    prismaMock.transaction.findMany.mockResolvedValue([
+      { hash: 'a', timestamp: 10, address: { networkId: 1 } },
+      { hash: 'a', timestamp: 12, address: { networkId: 1 } },
+      { hash: 'b', timestamp: 11, address: { networkId: 2 } },
+      { hash: 'a', timestamp: 13, address: { networkId: 2 } }
+    ] as any)
+    prisma.transaction.findMany = prismaMock.transaction.findMany
+
+    const result = await transactionService.fetchUnconfirmedTransactionsToRecheck(1000, 50)
+
+    expect(result).toEqual([
+      { hash: 'a', networkId: 1, timestamp: 10 },
+      { hash: 'b', networkId: 2, timestamp: 11 },
+      { hash: 'a', networkId: 2, timestamp: 13 }
+    ])
+  })
+})

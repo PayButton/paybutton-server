@@ -1,6 +1,6 @@
 import { BlockInfo, ChronikClient, ConnectionStrategy, ScriptUtxo, Tx, WsConfig, WsEndpoint, WsMsgClient, WsSubScriptClient } from 'chronik-client'
 import { encodeCashAddress, decodeCashAddress } from 'ecashaddrjs'
-import { AddressWithTransaction, BlockchainInfo, TransactionDetails, ProcessedMessages, SubbedAddressesLog, SyncAndSubscriptionReturn, SubscriptionReturn, SimpleBlockInfo } from 'types/chronikTypes'
+import { AddressWithTransaction, BlockchainInfo, TransactionDetails, ProcessedMessages, SubbedAddressesLog, SyncAndSubscriptionReturn, SubscriptionReturn, SimpleBlockInfo, UnconfirmedTxRecheckResult } from 'types/chronikTypes'
 import { CHRONIK_MESSAGE_CACHE_DELAY, RESPONSE_MESSAGES, XEC_TIMESTAMP_THRESHOLD, XEC_NETWORK_ID, BCH_NETWORK_ID, BCH_TIMESTAMP_THRESHOLD, CHRONIK_FETCH_N_TXS_PER_PAGE, KeyValueT, NETWORK_IDS_FROM_SLUGS, SOCKET_MESSAGES, NETWORK_IDS, NETWORK_TICKERS, MainNetworkSlugsType, MAX_MEMPOOL_TXS_TO_PROCESS_AT_A_TIME, MAX_CONFIRMED_TXS_TO_PROCESS_AT_A_TIME, MEMPOOL_PROCESS_DELAY, CONFIRMED_TX_PROCESS_DELAY, CHRONIK_INITIALIZATION_DELAY, CHRONIK_SYNCING_WAIT_TIMEOUT_MS, LATENCY_TEST_CHECK_DELAY, INITIAL_ADDRESS_SYNC_FETCH_CONCURRENTLY, TX_EMIT_BATCH_SIZE, DB_COMMIT_BATCH_SIZE, MAX_TXS_PER_ADDRESS, TX_BATCH_POLLING_DELAY, SLOW_ADDRESS_SYNC_LOG_THRESHOLD, SLOWEST_ADDRESSES_TO_LOG, CHRONIK_HTTP_MAX_TRIES, CHRONIK_HTTP_BASE_DELAY_MS, CHRONIK_WS_BASE_DELAY_MS, CHRONIK_WS_MAX_DELAY_MS } from 'constants/index'
 import { productionAddresses } from 'prisma-local/seeds/addresses'
 import prisma from 'prisma-local/clientInstance'
@@ -44,6 +44,17 @@ import { AddressType } from 'ecashaddrjs/dist/types'
 import { DecimalJsLike } from '@prisma/client/runtime/library'
 
 const decoder = new TextDecoder()
+
+/**
+ * Whether a chronik error means the tx is unknown to the node: neither in a
+ * block nor in the mempool. chronik-client reports it as
+ * `Failed getting /tx/<txid>: 404: Transaction <txid> not found in the index`.
+ * Matching on a bare `404` would also match txids that contain it.
+ */
+export function isChronikTxNotFoundError (err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err)
+  return /not found in the index|(^|:\s)404:/.test(message)
+}
 
 export function getNullDataScriptData (outputScript: string): OpReturnData | null {
   if (outputScript.length < 2 || outputScript.length % 2 !== 0) {
@@ -1010,9 +1021,7 @@ export class ChronikBlockchainClient {
             await this.handleUpdateClientPaymentStatus(amount, opReturn, 'CONFIRMED' as ClientPaymentStatus, addressWithTransaction.address.address)
           }
         } catch (e: any) {
-          const msg404 = String(e?.message ?? e)
-          const is404 = /not found in the index|404/.test(msg404)
-          if (is404) {
+          if (isChronikTxNotFoundError(e)) {
             console.log(`${this.CHRONIK_MSG_PREFIX}: [${msg.msgType}] tx ${msg.txid} not found in chronik, marking as orphaned`)
             await markTransactionsOrphaned(msg.txid)
           } else {
@@ -1148,18 +1157,59 @@ export class ChronikBlockchainClient {
       blockPageTxs = await this.getBlockTxsPage(blockHash, page, pageSize)
     }
     for (const transaction of blockTxsToSync) {
-      const addressesWithTransactions = await this.getAddressesForTransaction(transaction)
+      await this.persistChronikTransaction(transaction)
+    }
+  }
 
-      for (const addressWithTransaction of addressesWithTransactions) {
-        const { created, tx } = await upsertTransaction(addressWithTransaction.transaction)
-        if (tx !== undefined) {
-          const broadcastTxData = this.broadcastIncomingTx(addressWithTransaction.address.address, transaction, tx)
-          if (created) { // only execute trigger for newly added txs
-            await executeAddressTriggers(broadcastTxData, tx.address.networkId)
-          }
+  /**
+   * Upserts `transaction` for every address of ours it touches, through the same
+   * path as the websocket handlers: prices, caches and payment summaries are
+   * updated, the tx is broadcast, and triggers run for rows that are new.
+   * Returns the addresses it was stored for.
+   */
+  private async persistChronikTransaction (transaction: Tx): Promise<AddressWithTransaction[]> {
+    const addressesWithTransactions = await this.getAddressesForTransaction(transaction)
+
+    for (const addressWithTransaction of addressesWithTransactions) {
+      const { created, tx } = await upsertTransaction(addressWithTransaction.transaction)
+      if (tx !== undefined) {
+        const broadcastTxData = this.broadcastIncomingTx(addressWithTransaction.address.address, transaction, tx)
+        if (created) { // only execute trigger for newly added txs
+          await executeAddressTriggers(broadcastTxData, tx.address.networkId)
         }
       }
     }
+    return addressesWithTransactions
+  }
+
+  /**
+   * Looks up a tx stored as unconfirmed and brings it up to date, for when the
+   * websocket missed its TX_CONFIRMED / TX_REMOVED_FROM_MEMPOOL (e.g. while
+   * disconnected or restarting):
+   * - in a block: stored as confirmed, at the block's timestamp, and the client
+   *   payments it pays are marked as confirmed;
+   * - unknown to chronik: marked as orphaned, as the TX_CONFIRMED handler does;
+   * - still in the mempool: left as it is.
+   * Other chronik errors are thrown.
+   */
+  public async recheckUnconfirmedTransaction (hash: string): Promise<UnconfirmedTxRecheckResult> {
+    let transaction: Tx
+    try {
+      transaction = await this.fetchTxWithRetry(hash)
+    } catch (err) {
+      if (!isChronikTxNotFoundError(err)) throw err
+      await markTransactionsOrphaned(hash)
+      return 'orphaned'
+    }
+    if (transaction.block === undefined) {
+      return 'unconfirmed'
+    }
+    const addressesWithTransactions = await this.persistChronikTransaction(transaction)
+    for (const addressWithTransaction of addressesWithTransactions) {
+      const { amount, opReturn } = addressWithTransaction.transaction
+      await this.handleUpdateClientPaymentStatus(amount, opReturn, 'CONFIRMED' as ClientPaymentStatus, addressWithTransaction.address.address)
+    }
+    return 'confirmed'
   }
 
   private getRelatedAddressesForTransaction (transaction: Tx): string[] {
@@ -1726,6 +1776,15 @@ class MultiBlockchainClient {
 
   public async getTransactionDetails (hash: string, networkSlug: string): Promise<TransactionDetails> {
     return await this.clients[networkSlug as MainNetworkSlugsType].getTransactionDetails(hash)
+  }
+
+  public async recheckUnconfirmedTransaction (hash: string, networkSlug: string): Promise<UnconfirmedTxRecheckResult> {
+    await this.waitForStart()
+    const client = this.clients[networkSlug as MainNetworkSlugsType]
+    if (client === undefined) {
+      throw new Error(`No chronik client for network ${networkSlug}`)
+    }
+    return await client.recheckUnconfirmedTransaction(hash)
   }
 
   public async getLastBlockTimestamp (networkSlug: string): Promise<number> {

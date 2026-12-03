@@ -1,6 +1,6 @@
 import { Worker } from 'bullmq'
 import { redisBullMQ } from 'redis/clientInstance'
-import { DEFAULT_WORKER_LOCK_DURATION, NETWORK_SLUGS_FROM_IDS } from 'constants/index'
+import { DEFAULT_WORKER_LOCK_DURATION, NETWORK_SLUGS_FROM_IDS, UNCONFIRMED_TX_CHECK_MAX_PER_RUN, UNCONFIRMED_TX_CHECK_MIN_AGE_SECONDS, UNCONFIRMED_TX_STALE_WARNING_AGE_SECONDS } from 'constants/index'
 import { clearBalanceCache } from 'redis/balanceCache'
 import { clearDashboardCache } from 'redis/dashboardCache'
 import { SyncProgressTracker } from 'redis/syncProgress'
@@ -8,7 +8,7 @@ import { fetchAllAddresses } from 'services/addressService'
 import { cleanupExpiredClientPayments } from 'services/clientPaymentService'
 import { multiBlockchainClient } from 'services/chronikService'
 import { invalidatePaymentSummaries, rebuildAgedPaymentSummaries, rebuildStalePaymentSummaries } from 'services/paymentSummaryService'
-import { connectAllTransactionsToPrices, fetchUnconfirmedNonOrphanedTransactions, markTransactionConfirmed, markTransactionsOrphaned } from 'services/transactionService'
+import { connectAllTransactionsToPrices, fetchUnconfirmedTransactionsToRecheck } from 'services/transactionService'
 import { fetchAllUsers, fetchUsersForAddresses } from 'services/userService'
 
 import * as priceService from 'services/priceService'
@@ -217,63 +217,66 @@ export const cleanupClientPaymentsWorker = async (queueName: string): Promise<vo
   })
 }
 
+export interface UnconfirmedTxVerificationSummary {
+  checked: number
+  confirmed: number
+  orphaned: number
+  stillUnconfirmed: number
+  failed: number
+}
+
+/**
+ * Makes sure txs stored as unconfirmed eventually end up confirmed or
+ * orphaned, in case the chronik websocket missed the message that would have
+ * done it. Looks up the oldest ones on chronik, one at a time and at most
+ * UNCONFIRMED_TX_CHECK_MAX_PER_RUN per run; ones seen too recently are left to
+ * the websocket handlers. A failed lookup is logged and retried on the next run.
+ */
+export async function verifyUnconfirmedTransactions (): Promise<UnconfirmedTxVerificationSummary> {
+  const now = Math.floor(Date.now() / 1000)
+  const txs = await fetchUnconfirmedTransactionsToRecheck(
+    now - UNCONFIRMED_TX_CHECK_MIN_AGE_SECONDS,
+    UNCONFIRMED_TX_CHECK_MAX_PER_RUN
+  )
+  console.log(`[UNCONFIRMED TX VERIFICATION] Found ${txs.length} unconfirmed txs to verify`)
+
+  const summary: UnconfirmedTxVerificationSummary = { checked: txs.length, confirmed: 0, orphaned: 0, stillUnconfirmed: 0, failed: 0 }
+  const staleBefore = now - UNCONFIRMED_TX_STALE_WARNING_AGE_SECONDS
+  for (const { hash, networkId, timestamp } of txs) {
+    const networkSlug = NETWORK_SLUGS_FROM_IDS[networkId]
+    try {
+      const result = await multiBlockchainClient.recheckUnconfirmedTransaction(hash, networkSlug)
+      if (result === 'confirmed') {
+        summary.confirmed += 1
+        console.log(`[UNCONFIRMED TX VERIFICATION] tx ${hash} was confirmed, updated it`)
+      } else if (result === 'orphaned') {
+        summary.orphaned += 1
+        console.log(`[UNCONFIRMED TX VERIFICATION] tx ${hash} not found on ${networkSlug}, marked as orphaned`)
+      } else {
+        summary.stillUnconfirmed += 1
+        if (timestamp < staleBefore) {
+          console.warn(`[UNCONFIRMED TX VERIFICATION] WARNING: tx ${hash} on ${networkSlug} is over ${UNCONFIRMED_TX_STALE_WARNING_AGE_SECONDS / 3600}h old and still in the mempool`)
+        }
+      }
+    } catch (err: any) {
+      summary.failed += 1
+      console.error(`[UNCONFIRMED TX VERIFICATION] Error checking tx ${hash} on ${networkSlug}: ${String(err?.message ?? err)}`)
+    }
+  }
+
+  console.log(
+    `[UNCONFIRMED TX VERIFICATION] Finished: ${summary.confirmed} confirmed, ${summary.orphaned} orphaned, ` +
+    `${summary.stillUnconfirmed} still unconfirmed, ${summary.failed} failed`
+  )
+  return summary
+}
+
 export const verifyUnconfirmedTransactionsWorker = async (queueName: string): Promise<void> => {
   const worker = new Worker(
     queueName,
     async (job) => {
       console.log(`[UNCONFIRMED TX VERIFICATION] job ${job.id as string}: checking unconfirmed transactions...`)
-
-      const unconfirmedTxs = await fetchUnconfirmedNonOrphanedTransactions()
-      console.log(`[UNCONFIRMED TX VERIFICATION] Found ${unconfirmedTxs.length} unconfirmed transactions to verify`)
-
-      let confirmedCount = 0
-      let orphanedCount = 0
-      const oneDayAgo = Math.floor(Date.now() / 1000) - (24 * 60 * 60)
-
-      // Group transactions by hash to avoid duplicate chronik calls
-      const txsByHash = new Map<string, typeof unconfirmedTxs>()
-      for (const tx of unconfirmedTxs) {
-        const existing = txsByHash.get(tx.hash) ?? []
-        existing.push(tx)
-        txsByHash.set(tx.hash, existing)
-      }
-
-      for (const [hash, txs] of txsByHash.entries()) {
-        const networkId = txs[0].address.networkId
-        const networkSlug = NETWORK_SLUGS_FROM_IDS[networkId]
-
-        try {
-          const txDetails = await multiBlockchainClient.getTransactionDetails(hash, networkSlug)
-
-          // If tx has a block, it's confirmed
-          if (txDetails.block?.height !== undefined && txDetails.block.height !== null) {
-            const blockTimestamp = Number(txDetails.block.timestamp)
-            await markTransactionConfirmed(hash, blockTimestamp)
-            confirmedCount += txs.length
-            console.log(`[UNCONFIRMED TX VERIFICATION] Marked tx ${hash} as confirmed`)
-          } else {
-            // Still unconfirmed - txs over a day old should always be either confirmed or orphaned
-            const oldestTx = txs.reduce((oldest, tx) => tx.timestamp < oldest.timestamp ? tx : oldest, txs[0])
-            if (oldestTx.timestamp < oneDayAgo) {
-              console.warn(`[UNCONFIRMED TX VERIFICATION] WARNING: tx ${hash} is over 1 day old and still unconfirmed (address: ${oldestTx.address.address})`)
-            }
-          }
-        } catch (err: any) {
-          const errMsg = String(err?.message ?? err)
-          const is404 = /not found in the index|404/.test(errMsg)
-
-          if (is404) {
-            // Transaction no longer exists on the network
-            await markTransactionsOrphaned(hash)
-            orphanedCount += txs.length
-            console.log(`[UNCONFIRMED TX VERIFICATION] Marked tx ${hash} as orphaned (not found)`)
-          } else {
-            console.error(`[UNCONFIRMED TX VERIFICATION] Error checking tx ${hash}: ${errMsg}`)
-          }
-        }
-      }
-
-      console.log(`[UNCONFIRMED TX VERIFICATION] Finished: ${confirmedCount} confirmed, ${orphanedCount} orphaned`)
+      await verifyUnconfirmedTransactions()
     },
     {
       connection: redisBullMQ,
