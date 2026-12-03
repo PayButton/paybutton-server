@@ -148,7 +148,7 @@ export default function Payments ({ user, userId, organization }: PaybuttonsProp
   }, [selectedButtonIds, selectedTransactionYears, endDate])
 
   const fetchPaybuttons = async (): Promise<any> => {
-    const res = await fetch(`/api/paybuttons?userId=${user?.userProfile.id}`, {
+    const res = await fetch('/api/paybuttons', {
       method: 'GET'
     })
     if (res.status === 200) {
