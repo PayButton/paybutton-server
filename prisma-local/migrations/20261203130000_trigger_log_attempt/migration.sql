@@ -1,0 +1,2 @@
+-- AlterTable
+ALTER TABLE `TriggerLog` ADD COLUMN `attempt` INTEGER NOT NULL DEFAULT 1;

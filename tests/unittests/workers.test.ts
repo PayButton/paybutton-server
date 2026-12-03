@@ -23,6 +23,7 @@ jest.mock('../../services/clientPaymentService', () => ({ cleanupExpiredClientPa
 jest.mock('../../services/chronikService', () => ({ multiBlockchainClient: {} }))
 jest.mock('../../services/transactionService', () => ({ connectAllTransactionsToPrices: jest.fn() }))
 jest.mock('../../services/priceService', () => ({}))
+jest.mock('../../services/triggerService', () => ({ retryTriggerPost: jest.fn() }))
 
 describe('invalidateCachesAfterBlockchainSync', () => {
   beforeEach(() => {

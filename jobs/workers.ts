@@ -1,6 +1,6 @@
 import { Worker } from 'bullmq'
 import { redisBullMQ } from 'redis/clientInstance'
-import { DEFAULT_WORKER_LOCK_DURATION } from 'constants/index'
+import { DEFAULT_WORKER_LOCK_DURATION, TRIGGER_POST_RETRY_CONCURRENCY } from 'constants/index'
 import { clearBalanceCache } from 'redis/balanceCache'
 import { clearDashboardCache } from 'redis/dashboardCache'
 import { SyncProgressTracker } from 'redis/syncProgress'
@@ -10,6 +10,8 @@ import { multiBlockchainClient } from 'services/chronikService'
 import { invalidatePaymentSummaries, rebuildAgedPaymentSummaries, rebuildStalePaymentSummaries } from 'services/paymentSummaryService'
 import { connectAllTransactionsToPrices } from 'services/transactionService'
 import { fetchAllUsers, fetchUsersForAddresses } from 'services/userService'
+import { retryTriggerPost } from 'services/triggerService'
+import { TriggerPostRetryJobData } from './triggerPostRetryQueue'
 
 import * as priceService from 'services/priceService'
 
@@ -214,5 +216,24 @@ export const cleanupClientPaymentsWorker = async (queueName: string): Promise<vo
 
   worker.on('failed', (job, err) => {
     console.error(`[CLIENT_PAYMENT CLEANUP] job ${job?.id as string}: FAILED — ${err.message}`)
+  })
+}
+
+// Retries failed payment trigger POST requests; see retryTriggerPost.
+export const triggerPostRetriesWorker = async (queueName: string): Promise<void> => {
+  const worker = new Worker<TriggerPostRetryJobData>(
+    queueName,
+    async (job) => {
+      await retryTriggerPost(job.data)
+    },
+    {
+      connection: redisBullMQ,
+      lockDuration: DEFAULT_WORKER_LOCK_DURATION,
+      concurrency: TRIGGER_POST_RETRY_CONCURRENCY
+    }
+  )
+
+  worker.on('failed', (job, err) => {
+    console.error(`[TRIGGER RETRY] job ${job?.id as string}: FAILED — ${err.message}`)
   })
 }

@@ -352,6 +352,23 @@ export const TRIGGER_EMAIL_CONCURRENCY = 100
 
 export const TRIGGER_LOG_BATCH_SIZE = 200
 
+// Payment trigger POST requests that fail for a reason that may be temporary
+// (network error, timeout, 408, 425, 429 or 5xx) are retried this long after the
+// first attempt, one retry per entry. Retries don't use credits.
+export const TRIGGER_POST_RETRY_SCHEDULE_MS = [
+  5 * 1000,
+  10 * 1000,
+  30 * 1000,
+  60 * 1000,
+  5 * 60 * 1000,
+  10 * 60 * 1000,
+  30 * 60 * 1000,
+  60 * 60 * 1000
+]
+export const TRIGGER_POST_MAX_ATTEMPTS = TRIGGER_POST_RETRY_SCHEDULE_MS.length + 1
+export const TRIGGER_POST_RETRY_QUEUE_NAME = 'triggerPostRetries'
+export const TRIGGER_POST_RETRY_CONCURRENCY = 20
+
 export const PRICES_CONNECTION_BATCH_SIZE = 1_000
 // interactive $transaction timeout in ms (for batched delete + createMany of prices)
 export const PRICES_CONNECTION_TIMEOUT = 30_000

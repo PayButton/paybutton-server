@@ -11,6 +11,7 @@ interface TriggerLogRow {
   updatedAt: string
   isError: boolean
   actionType: ActionType
+  attempt?: number
   sentData?: string
   email?: string
   response: string
@@ -172,6 +173,13 @@ const TriggerLogs = ({
     () => [
       timeCol,
       statusCol,
+      {
+        Header: 'Attempt',
+        id: 'attempt',
+        accessor: 'attempt',
+        disableSortBy: true,
+        Cell: ({ value }: { value?: number }) => value ?? 1
+      },
       {
         Header: 'Sent Data',
         id: 'sentData',

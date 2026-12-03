@@ -226,6 +226,7 @@ model TriggerLog {
   isError   Boolean
   actionType   String
   data       String               @db.LongText
+  attempt    Int                  @default(1)
 }
 
 model SideshiftShift {

@@ -1,6 +1,6 @@
 import { PaybuttonTrigger, Prisma } from '@prisma/client'
 import axios from 'axios'
-import { RESPONSE_MESSAGES, NETWORK_TICKERS_FROM_ID, SUPPORTED_QUOTES_FROM_ID, TRIGGER_LOG_BATCH_SIZE, TRIGGER_POST_CONCURRENCY, TRIGGER_EMAIL_CONCURRENCY, N_OF_QUOTES } from 'constants/index'
+import { RESPONSE_MESSAGES, NETWORK_TICKERS_FROM_ID, SUPPORTED_QUOTES_FROM_ID, TRIGGER_LOG_BATCH_SIZE, TRIGGER_POST_CONCURRENCY, TRIGGER_EMAIL_CONCURRENCY, N_OF_QUOTES, TRIGGER_POST_MAX_ATTEMPTS, TRIGGER_POST_RETRY_SCHEDULE_MS } from 'constants/index'
 import prisma from 'prisma-local/clientInstance'
 import { EMPTY_OP_RETURN, OpReturnData, parseTriggerPostData } from 'utils/validators'
 import { BroadcastTxData, SimplifiedTransaction } from 'ws-service/types'
@@ -10,6 +10,8 @@ import { MAIL_FROM, MAIL_HTML_REPLACER, MAIL_SUBJECT, getMailerTransporter } fro
 import { getTransactionValue } from './transactionService'
 import { AllPrices, QuoteValues, fetchPricesForNetworkAndTimestamp, flattenTimestamp } from './priceService'
 import { runAsyncInBatches } from 'utils/index'
+import { TriggerPostRetryJobData, enqueueTriggerPostRetry } from 'jobs/triggerPostRetryQueue'
+import { randomBytes } from 'crypto'
 
 // Include Paybutton.owner user inline so we don't refetch per trigger
 const triggerWithPaybuttonAndUserInclude = {
@@ -379,13 +381,83 @@ function buildPostParams (
   }
 }
 
+// Whether a failed POST may succeed if retried later: no response (network
+// error, timeout), or a response saying to try again later. Other 4xx responses
+// mean the request itself is wrong, so retrying it is pointless.
+export function isRetryablePostError (err: any): boolean {
+  if (err?.isAxiosError !== true) return false
+  const status: number | undefined = err.response?.status
+  if (status === undefined) return true
+  return status === 408 || status === 425 || status === 429 || status >= 500
+}
+
+function postErrorLogData (err: any, postedData: unknown, postURL: string): PostDataTriggerLogError {
+  return { errorName: err.name, errorMessage: err.message, errorStack: err.stack, triggerPostData: postedData as string, triggerPostURL: postURL }
+}
+
+// Enqueues the given retries, unless they're past the last attempt. Failing to
+// enqueue a retry is logged, never thrown.
+export async function scheduleTriggerPostRetries (retries: TriggerPostRetryJobData[]): Promise<void> {
+  for (const retry of retries) {
+    if (retry.attempt > TRIGGER_POST_MAX_ATTEMPTS) {
+      console.warn(`[TRIGGER RETRY]: giving up on trigger ${retry.triggerId} after ${retry.attempt - 1} attempts`)
+      continue
+    }
+    const runAt = retry.firstAttemptAt + TRIGGER_POST_RETRY_SCHEDULE_MS[retry.attempt - 2]
+    try {
+      await enqueueTriggerPostRetry(retry, Math.max(0, runAt - Date.now()))
+    } catch (err: any) {
+      console.error(`[TRIGGER RETRY]: could not schedule attempt ${retry.attempt} of trigger ${retry.triggerId}: ${err?.message as string}`)
+    }
+  }
+}
+
+/**
+ * Makes one retry of a failed payment trigger POST request, posting exactly what
+ * the first attempt posted, logs it with its attempt number and, if it failed
+ * for a reason that may be temporary, schedules the next one.
+ * Retries don't use credits. A retry of a trigger that was deleted or whose URL
+ * or data changed since the first attempt is dropped.
+ */
+export async function retryTriggerPost (retry: TriggerPostRetryJobData): Promise<void> {
+  const trigger = await prisma.paybuttonTrigger.findUnique({ where: { id: retry.triggerId } })
+  if (
+    trigger === null ||
+    trigger.deletedAt !== null ||
+    trigger.postURL !== retry.postURL ||
+    trigger.postData !== retry.postData
+  ) {
+    console.log(`[TRIGGER RETRY]: trigger ${retry.triggerId} was deleted or changed, dropping attempt ${retry.attempt}`)
+    return
+  }
+
+  let data: PostDataTriggerLog | PostDataTriggerLogError
+  let isError = false
+  let retryable = false
+  try {
+    const resp = await axios.post(retry.postURL, retry.postedData, { timeout: config.triggerPOSTTimeout })
+    data = { postedData: retry.postedData as string, postedURL: retry.postURL, responseData: resp.data }
+  } catch (err: any) {
+    isError = true
+    retryable = isRetryablePostError(err)
+    data = postErrorLogData(err, retry.postedData, retry.postURL)
+  }
+  await prisma.triggerLog.create({
+    data: { triggerId: retry.triggerId, isError, actionType: 'PostData', data: JSON.stringify(data), attempt: retry.attempt }
+  })
+  if (retryable) {
+    await scheduleTriggerPostRetries([{ ...retry, attempt: retry.attempt + 1 }])
+  }
+}
+
 function makePostTask (
   trigger: TriggerWithPaybuttonAndUser,
   tx: SimplifiedTransaction,
   currency: string,
   valueStr: string,
   logs: Prisma.TriggerLogCreateManyInput[],
-  address: string
+  address: string,
+  retries: TriggerPostRetryJobData[]
 ): () => Promise<boolean> {
   return async () => {
     const actionType: TriggerLogActionType = 'PostData'
@@ -393,6 +465,7 @@ function makePostTask (
     let isError = false
     let data!: PostDataTriggerLog | PostDataTriggerLogError
     let parsed: any = null
+    const firstAttemptAt = Date.now()
     try {
       const params = buildPostParams(trigger, tx, currency, valueStr, address)
       parsed = parseTriggerPostData({ userId: trigger.paybutton.user.id, postData: trigger.postData, postDataParameters: params })
@@ -402,7 +475,18 @@ function makePostTask (
       data = { postedData: parsed, postedURL: trigger.postURL, responseData: resp.data }
     } catch (err: any) {
       isError = true
-      data = { errorName: err.name, errorMessage: err.message, errorStack: err.stack, triggerPostData: parsed ?? trigger.postData, triggerPostURL: trigger.postURL }
+      data = postErrorLogData(err, parsed ?? trigger.postData, trigger.postURL)
+      if (parsed !== null && isRetryablePostError(err)) {
+        retries.push({
+          retryId: randomBytes(16).toString('hex'),
+          triggerId: trigger.id,
+          postURL: trigger.postURL,
+          postData: trigger.postData,
+          postedData: parsed,
+          attempt: 2,
+          firstAttemptAt
+        })
+      }
     } finally {
       logs.push({ triggerId: trigger.id, isError, actionType, data: JSON.stringify(data) })
     }
@@ -588,6 +672,7 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
   const userEmailCredits: Record<string, number> = {}
 
   const logs: Prisma.TriggerLogCreateManyInput[] = []
+  const postRetries: TriggerPostRetryJobData[] = []
 
   // Build queues
   console.log(`[TRIGGER ${currency}]: preparing triggers for ${txItems.length} txs belonging to ${uniqueAddresses.length} addresses`)
@@ -641,7 +726,7 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
         }
         userPostCredits[user.id] ??= user.postCredits
         ;(postTaskQueueByUser[user.id] ??= []).push({
-          run: makePostTask(trigger, tx, currency, valueStr, logs, address),
+          run: makePostTask(trigger, tx, currency, valueStr, logs, address, postRetries),
           triggerId: trigger.id,
           actionType: 'PostData'
         })
@@ -716,6 +801,11 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
   const emailsAttemptedByUser = Object.fromEntries(emailResults.map(r => [r.userId, r.attempted]))
 
   await persistLogsAndDecrements(logs, emailsAttemptedByUser, postsAttemptedByUser)
+
+  if (postRetries.length > 0) {
+    console.log(`[TRIGGER ${currency}]: scheduling retries for ${postRetries.length} failed post triggers`)
+    await scheduleTriggerPostRetries(postRetries)
+  }
 
   const totalPostsAttempted = Object.values(postsAttemptedByUser).reduce((a, b) => a + b, 0)
   const totalEmailsAttempted = Object.values(emailsAttemptedByUser).reduce((a, b) => a + b, 0)
