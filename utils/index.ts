@@ -243,7 +243,9 @@ export const removeUnserializableFields = (user: UserProfile): void => {
   // `Date` objects are not serializable, so we convert it to string.
   (user.createdAt as any) = user.createdAt.toString();
   (user.lastSentVerificationEmailAt as any) = user.lastSentVerificationEmailAt === null ? null : user.lastSentVerificationEmailAt.toString();
-  (user.updatedAt as any) = user.updatedAt.toString()
+  (user.updatedAt as any) = user.updatedAt.toString();
+  (user.proUntil as any) = user.proUntil == null ? null : user.proUntil.toString();
+  (user.triggerCreditsResetAt as any) = user.triggerCreditsResetAt == null ? null : user.triggerCreditsResetAt.toString()
 }
 
 export async function runAsyncInBatches (taskName: string, tasks: Array<() => Promise<void>>, batchSize: number): Promise<void> {

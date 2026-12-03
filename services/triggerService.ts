@@ -10,6 +10,7 @@ import { MAIL_FROM, MAIL_HTML_REPLACER, MAIL_SUBJECT, getMailerTransporter } fro
 import { getTransactionValue } from './transactionService'
 import { AllPrices, QuoteValues, fetchPricesForNetworkAndTimestamp, flattenTimestamp } from './priceService'
 import { runAsyncInBatches } from 'utils/index'
+import { UserTriggerCredits, refreshUsersTriggerCredits } from './userService'
 
 // Include Paybutton.owner user inline so we don't refetch per trigger
 const triggerWithPaybuttonAndUserInclude = {
@@ -589,6 +590,18 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
 
   const logs: Prisma.TriggerLogCreateManyInput[] = []
 
+  // Credits are a daily allowance: refill them if this is the first use of the
+  // day, and read the current balances (not the ones loaded with the triggers).
+  const triggerUserIds = [...new Set(
+    [...triggersByAddress.values()].flat().map(t => t.paybutton.user.id)
+  )]
+  const currentCredits = new Map<string, UserTriggerCredits>()
+  try {
+    for (const c of await refreshUsersTriggerCredits(triggerUserIds)) currentCredits.set(c.id, c)
+  } catch (err: any) {
+    console.error(`[TRIGGER ${currency}]: could not refresh trigger credits, using the loaded ones: ${err?.message as string}`)
+  }
+
   // Build queues
   console.log(`[TRIGGER ${currency}]: preparing triggers for ${txItems.length} txs belonging to ${uniqueAddresses.length} addresses`)
 
@@ -613,7 +626,7 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
     for (const trigger of triggers) {
       const user = trigger.paybutton.user
       if (trigger.isEmailTrigger) {
-        userEmailCredits[user.id] ??= user.emailCredits
+        userEmailCredits[user.id] ??= currentCredits.get(user.id)?.emailCredits ?? user.emailCredits
         ;(emailTaskQueueByUser[user.id] ??= []).push({
           run: makeEmailTask(trigger, tx, currency, logs),
           triggerId: trigger.id,
@@ -639,7 +652,7 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
           }
           valueStr = values[SUPPORTED_QUOTES_FROM_ID[user.preferredCurrencyId]].toString()
         }
-        userPostCredits[user.id] ??= user.postCredits
+        userPostCredits[user.id] ??= currentCredits.get(user.id)?.postCredits ?? user.postCredits
         ;(postTaskQueueByUser[user.id] ??= []).push({
           run: makePostTask(trigger, tx, currency, valueStr, logs, address),
           triggerId: trigger.id,
@@ -711,7 +724,7 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
     }
   }
 
-  // count accepted triggers for decrements (charge only accepted)
+  // charge every attempted trigger, accepted or not
   const postsAttemptedByUser = Object.fromEntries(postResults.map(r => [r.userId, r.attempted]))
   const emailsAttemptedByUser = Object.fromEntries(emailResults.map(r => [r.userId, r.attempted]))
 

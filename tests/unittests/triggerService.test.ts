@@ -32,6 +32,12 @@ jest.mock('config', () => ({
   __esModule: true,
   default: {
     triggerPOSTTimeout: 3000,
+    proSettings: {
+      standardDailyEmailLimit: 5,
+      proDailyEmailLimit: 100,
+      standardDailyPostLimit: 5,
+      proDailyPostLimit: 100
+    },
     networkBlockchainURLs: { ecash: ['https://xec.paybutton.org'], bitcoincash: ['https://bch.paybutton.org'] },
     wsBaseURL: 'localhost:5000'
   }
@@ -107,9 +113,11 @@ const makeUser = (over: Partial<UserProfile> = {}): UserProfile => ({
   preferredCurrencyId: over.preferredCurrencyId ?? 1,
   preferredTimezone: over.preferredTimezone ?? '',
   proUntil: over.proUntil ?? null,
+  csvRowCollapsing: over.csvRowCollapsing ?? true,
   organizationId: over.organizationId ?? null,
   emailCredits: over.emailCredits ?? 5,
-  postCredits: over.postCredits ?? 5
+  postCredits: over.postCredits ?? 5,
+  triggerCreditsResetAt: over.triggerCreditsResetAt ?? null
 })
 
 const primaryAddr = 'ecash:qprimary'
@@ -130,6 +138,7 @@ beforeEach((): void => {
   prisma.paybutton.findUniqueOrThrow = prismaMock.paybutton.findUniqueOrThrow
   prisma.userProfile.findMany = prismaMock.userProfile.findMany
   prisma.userProfile.update = prismaMock.userProfile.update
+  prisma.userProfile.updateMany = prismaMock.userProfile.updateMany
   prisma.userProfile.findUniqueOrThrow = prismaMock.userProfile.findUniqueOrThrow
   prisma.$transaction = prismaMock.$transaction
 
@@ -515,6 +524,34 @@ describe('executeTriggersBatch mechanics', () => {
     const dataAny = updates[0][0].data as any
     expect(dataAny.postCredits.decrement).toBe(2)
     expect(dataAny.emailCredits.decrement).toBe(1)
+  })
+
+  it('refills stale daily credits before running and uses the current balances', async () => {
+    // the user loaded with the trigger has 0 credits, but the refreshed balance has 2
+    const staleUser = makeUser({ id: 'u', emailCredits: 0, postCredits: 0 })
+    const trig = { ...trigPost, paybutton: { ...trigPost.paybutton, user: staleUser } }
+    prismaMock.userProfile.updateMany.mockResolvedValue({ count: 1 })
+    prismaMock.userProfile.findMany.mockResolvedValue([{ ...staleUser, postCredits: 2 }])
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([trig, trig] as any)
+
+    await executeTriggersBatch([{ address: primaryAddr, txs: [mkTx('h1')] }] as any, 1)
+
+    expect(prismaMock.userProfile.updateMany).toHaveBeenCalledTimes(2)
+    for (const call of prismaMock.userProfile.updateMany.mock.calls) {
+      expect(JSON.stringify(call[0].where)).toContain('"in":["u"]')
+    }
+    expect(mockedAxios.post).toHaveBeenCalledTimes(2)
+    const upd = prismaMock.userProfile.update.mock.calls[0][0] as any
+    expect(upd.data.postCredits.decrement).toBe(2)
+  })
+
+  it('still runs triggers with the loaded credits if refreshing them fails', async () => {
+    prismaMock.userProfile.updateMany.mockRejectedValueOnce(new Error('db down'))
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([trigPost] as any)
+
+    await executeTriggersBatch([{ address: primaryAddr, txs: [mkTx('h1')] }] as any, 1)
+
+    expect(mockedAxios.post).toHaveBeenCalledTimes(1)
   })
 
   it('credit decrement tx failure does not break logs', async () => {

@@ -352,6 +352,11 @@ export const TRIGGER_EMAIL_CONCURRENCY = 100
 
 export const TRIGGER_LOG_BATCH_SIZE = 200
 
+// Email and post trigger credits are a daily allowance, refilled to the user's
+// daily limit on the first use of each UTC day. An unlimited ("Inf") limit is
+// stored as this value, the largest the credits columns can hold.
+export const MAX_TRIGGER_CREDITS = 2_147_483_647
+
 export const PRICES_CONNECTION_BATCH_SIZE = 1_000
 // interactive $transaction timeout in ms (for batched delete + createMany of prices)
 export const PRICES_CONNECTION_TIMEOUT = 30_000
