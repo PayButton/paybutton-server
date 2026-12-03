@@ -56,6 +56,7 @@ export const RESPONSE_MESSAGES = {
   },
   INVALID_PRICE_STATE_400: { statusCode: 400, message: 'Missing expected quote price for transaction.' },
   COULD_NOT_GET_BLOCK_INFO_500: { statusCode: 500, message: "Couldn't get block info." },
+  CHRONIK_UNAVAILABLE_503: { statusCode: 503, message: 'Blockchain indexer is unavailable, try again later.' },
   NETWORK_SLUG_NOT_PROVIDED_400: { statusCode: 400, message: "'networkSlug' not provided." },
   QUOTE_SLUG_NOT_PROVIDED_400: { statusCode: 400, message: "'quoteSlug' not provided." },
   NO_CURRENT_PRICES_FOUND_404: { statusCode: 404, message: 'Current prices not found.' },
@@ -332,6 +333,15 @@ export const CHRONIK_WS_BASE_DELAY_MS = 5000
 export const CHRONIK_HTTP_MAX_TRIES = 3
 // Initial delay between retries in milliseconds. This is multiplied by 2 for each retry.
 export const CHRONIK_HTTP_BASE_DELAY_MS = 1000
+// Longest a single chronik HTTP attempt may take. chronik-client sets no timeout
+// of its own, so an unresponsive (rather than refusing) server would hang forever.
+export const CHRONIK_HTTP_ATTEMPT_TIMEOUT_MS = 30000
+// Total time budget for chronik calls made while answering a web request
+// (balance, tx details, network status), retries included.
+export const CHRONIK_REQUEST_TIMEOUT_MS = 10000
+// After a web request finds a network's chronik unavailable, further web requests
+// for that network fail right away for this long instead of each waiting out the timeout.
+export const CHRONIK_UNAVAILABLE_BACKOFF_MS = 30000
 
 /* WIP RENAME ALL THOSE */
 // When fetching some address transactions, number of transactions to fetch at a time.
