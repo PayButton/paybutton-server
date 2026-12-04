@@ -13,6 +13,14 @@ export const removeAddressPrefix = function (addressString: string): string {
   return addressString
 }
 
+// Case-insensitive substring match, so both a full prefixed address and a
+// fragment of one (e.g. its last characters) find it. An empty query keeps all.
+export const filterAddressesBySearch = function (addresses: string[], query: string): string[] {
+  const term = query.trim().toLowerCase()
+  if (term === '') return addresses
+  return addresses.filter(address => address.toLowerCase().includes(term))
+}
+
 // Largest amount first. Stable, so equal amounts keep their original order.
 // Returns a new array.
 export const sortByAmountDesc = function <T extends { amount: Prisma.Decimal }>(list: T[]): T[] {

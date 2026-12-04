@@ -13,7 +13,7 @@
 }
 
 .button:hover {
-  background: var(--hover-accent-color);
+  background: var(--hover-accent-bg-color);
 }
 
 .button:disabled {

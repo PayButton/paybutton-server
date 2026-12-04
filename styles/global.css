@@ -87,8 +87,9 @@ button:not([aria-disabled='true']):hover,
 input[type='submit']:enabled:hover,
 input[type='reset']:enabled:hover,
 input[type='button']:enabled:hover {
-  background-color: var(--hover-accent-color) !important;
-  border-color: var(--hover-accent-color) !important;
+  background-color: var(--hover-accent-bg-color) !important;
+  border-color: var(--hover-accent-bg-color) !important;
+  color: var(--on-accent-color) !important;
   filter: none;
 }
 
@@ -107,6 +108,8 @@ input[type='button']:enabled:hover {
 
 .back_btn:hover {
   background-color: var(--accent-color) !important;
+  color: var(--on-accent-color) !important;
+  border-color: var(--on-accent-color);
 }
 
 .paybutton-table-ctn {
@@ -252,6 +255,7 @@ input[type='button']:enabled:hover {
 
 .table-button a:hover {
   background-color: var(--accent-color);
+  color: var(--on-accent-color);
 }
 
 .table-eye-ctn {
@@ -313,6 +317,7 @@ body[data-theme='dark'] .table-eye {
 
 .table-navigation-ctn button:hover {
   background-color: var(--accent-color);
+  color: var(--on-accent-color) !important;
   filter: none;
 }
 

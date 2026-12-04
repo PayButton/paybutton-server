@@ -1,6 +1,6 @@
 import prisma from 'prisma-local/clientInstance'
 import { Prisma, Transaction } from '@prisma/client'
-import { RESPONSE_MESSAGES, USD_QUOTE_ID, CAD_QUOTE_ID, N_OF_QUOTES, UPSERT_TRANSACTION_PRICES_ON_DB_TIMEOUT, SupportedQuotesType, NETWORK_IDS, PRICES_CONNECTION_BATCH_SIZE, PRICES_CONNECTION_TIMEOUT, PRICES_CONNECTION_TX_CHUNK_SIZE, UNPRICED_TXS_PAGE_SIZE, SYNC_INSERT_RETRY_DELAY, HUMAN_READABLE_DATE_FORMAT } from 'constants/index'
+import { RESPONSE_MESSAGES, USD_QUOTE_ID, CAD_QUOTE_ID, N_OF_QUOTES, UPSERT_TRANSACTION_PRICES_ON_DB_TIMEOUT, SupportedQuotesType, NETWORK_IDS, PRICES_CONNECTION_BATCH_SIZE, PRICES_CONNECTION_TIMEOUT, PRICES_CONNECTION_TX_CHUNK_SIZE, UNPRICED_TXS_PAGE_SIZE, SYNC_INSERT_RETRY_DELAY, HUMAN_READABLE_DATE_FORMAT, TX_PAGE_MERGE_MAX_ADDRESSES } from 'constants/index'
 import { fetchAddressBySubstring, fetchAddressById, fetchAddressesByPaybuttonId } from 'services/addressService'
 import { AllPrices, QuoteValues, fetchAndStoreMissingPrices, fetchPricesForNetworkAndTimestamp, flattenTimestamp } from 'services/priceService'
 import _ from 'lodash'
@@ -9,7 +9,7 @@ import { invalidatePaymentSummaries, refreshPaymentSummariesForTxs } from 'servi
 import { redis } from 'redis/clientInstance'
 import { SimplifiedTransaction } from 'ws-service/types'
 import { OpReturnData, parseAddress } from 'utils/validators'
-import { ButtonDisplayData, Payment } from 'redis/types'
+import { Payment } from 'redis/types'
 import moment from 'moment-timezone'
 import { v4 as uuidv4 } from 'uuid'
 
@@ -224,6 +224,98 @@ function paymentOrderBy (orderBy: unknown, orderDesc: boolean): TransactionOrder
   }
 }
 
+const isTimestampOrder = (orderBy: TransactionOrderBy): orderBy is { timestamp: Prisma.SortOrder } =>
+  Object.keys(orderBy).length === 1 && orderBy.timestamp !== undefined
+
+export interface TimestampRange {
+  gte: number
+  lte: number
+}
+
+export interface TxIdPageByTimestampParams {
+  addressIds: string[]
+  // Only txs with isPayment set. Reads the (addressId, isPayment, timestamp)
+  // index instead of (addressId, timestamp).
+  paymentsOnly: boolean
+  // A tx is kept if its timestamp is in any of these (inclusive) ranges.
+  timestampRanges?: TimestampRange[]
+  offset: number
+  limit: number
+  desc: boolean
+}
+
+// Ids of one page of the txs of `addressIds`, ordered by (timestamp, id).
+//
+// Each address's txs are already in timestamp order in its index range, so the
+// page is the merge of the first `offset + limit` entries of each address's
+// range: page 0 reads (number of addresses) * `limit` index entries, whatever
+// the number of txs. A single query over `addressId IN (...)` would read every
+// tx of every address and sort them all to keep `limit` of them, which is what
+// made the payments page of a large merchant take seconds.
+//
+// The id tie-break gives txs sharing a timestamp a stable order, so they are
+// neither repeated nor skipped across pages.
+export async function fetchTxIdPageByTimestamp ({
+  addressIds,
+  paymentsOnly,
+  timestampRanges,
+  offset,
+  limit,
+  desc
+}: TxIdPageByTimestampParams): Promise<string[]> {
+  if (addressIds.length === 0 || limit <= 0) return []
+  if (timestampRanges !== undefined && timestampRanges.length === 0) return []
+  const order = desc ? Prisma.sql`DESC` : Prisma.sql`ASC`
+  const paymentFilter = paymentsOnly ? Prisma.sql`AND \`isPayment\` = TRUE` : Prisma.empty
+  const rangeFilter = timestampRanges === undefined
+    ? Prisma.empty
+    : Prisma.sql`AND (${Prisma.join(
+        timestampRanges.map(r => Prisma.sql`(\`timestamp\` >= ${r.gte} AND \`timestamp\` <= ${r.lte})`),
+        ' OR '
+      )})`
+
+  let query: Prisma.Sql
+  if (addressIds.length > TX_PAGE_MERGE_MAX_ADDRESSES) {
+    query = Prisma.sql`
+      SELECT \`id\` FROM \`Transaction\`
+      WHERE \`addressId\` IN (${Prisma.join(addressIds)}) ${paymentFilter} ${rangeFilter}
+      ORDER BY \`timestamp\` ${order}, \`id\` ${order}
+      LIMIT ${limit} OFFSET ${offset}
+    `
+  } else {
+    const perAddress = addressIds.map(addressId => Prisma.sql`(
+      SELECT \`id\`, \`timestamp\` FROM \`Transaction\`
+      WHERE \`addressId\` = ${addressId} ${paymentFilter} ${rangeFilter}
+      ORDER BY \`timestamp\` ${order}, \`id\` ${order}
+      LIMIT ${offset + limit}
+    )`)
+    query = Prisma.sql`
+      SELECT p.\`id\` FROM (${Prisma.join(perAddress, ' UNION ALL ')}) p
+      ORDER BY p.\`timestamp\` ${order}, p.\`id\` ${order}
+      LIMIT ${limit} OFFSET ${offset}
+    `
+  }
+  const rows = await prisma.$queryRaw<Array<{ id: string }>>(query)
+  return rows.map(r => r.id)
+}
+
+// Fetches the txs with the given ids, in the order of `ids`.
+async function fetchTransactionsInIdOrder<T extends Prisma.TransactionInclude> (
+  ids: string[],
+  include: T
+): Promise<Array<Prisma.TransactionGetPayload<{ include: T }>>> {
+  if (ids.length === 0) return []
+  const txs = await prisma.transaction.findMany({
+    where: { id: { in: ids } },
+    include
+  }) as Array<Prisma.TransactionGetPayload<{ include: T }>>
+  const byId = new Map(txs.map(tx => [tx.id, tx]))
+  return ids.flatMap(id => {
+    const tx = byId.get(id)
+    return tx === undefined ? [] : [tx]
+  })
+}
+
 export async function fetchTransactionsByAddressListWithPagination (
   addressIdList: string[],
   page: number,
@@ -242,6 +334,25 @@ export async function fetchTransactionsByAddressListWithPagination (
         const { inputs, ...rest } = includePaybuttonsAndPricesAndInvoices
         return rest
       })()
+
+  if (isTimestampOrder(orderByQuery)) {
+    let addressIds = addressIdList
+    if (networkIdsListFilter !== undefined) {
+      const addresses = await prisma.address.findMany({
+        where: { id: { in: addressIdList }, networkId: { in: networkIdsListFilter } },
+        select: { id: true }
+      })
+      addressIds = addresses.map(a => a.id)
+    }
+    const ids = await fetchTxIdPageByTimestamp({
+      addressIds,
+      paymentsOnly: false,
+      offset: page * pageSize,
+      limit: pageSize,
+      desc: orderByQuery.timestamp === 'desc'
+    })
+    return await fetchTransactionsInIdOrder(ids, include) as unknown as TransactionsWithPaybuttonsAndPrices[]
+  }
 
   return await prisma.transaction.findMany({
     where: {
@@ -1278,115 +1389,77 @@ export const getTransactionValueInCurrency = (transaction: TransactionWithAddres
   return result[currency]
 }
 
+// A payment is listed once per button of the user its address is on, each
+// time with that button only, and pages are ordered by the button's name, then
+// newest first.
+//
+// The page is chosen from (tx, button) pairs alone, read from the
+// (addressId, isPayment, timestamp) index; prices and invoices are only
+// fetched for the txs on the page. Joining them before grouping and sorting
+// made this query read every price link and invoice of every payment of the
+// user for each page.
 export async function getPaymentsByUserIdOrderedByButtonName (
   userId: string,
   page: number,
   pageSize: number,
   orderDesc = true,
-  buttonIds?: string[]
+  buttonIds?: string[],
+  timestampRanges?: TimestampRange[]
 ): Promise<Payment[]> {
+  const addressIds = await fetchPaymentAddressIds(userId, buttonIds)
+  if (addressIds.length === 0) return []
+  if (timestampRanges !== undefined && timestampRanges.length === 0) return []
   const offset = page * pageSize
   const order = orderDesc ? Prisma.sql`DESC` : Prisma.sql`ASC`
   const buttonFilter = Array.isArray(buttonIds) && buttonIds.length > 0
-    ? Prisma.sql`AND p.id IN (${Prisma.join(buttonIds)})`
+    ? Prisma.sql`AND p.\`id\` IN (${Prisma.join(buttonIds)})`
     : Prisma.empty
+  const rangeFilter = timestampRanges === undefined
+    ? Prisma.empty
+    : Prisma.sql`AND (${Prisma.join(
+        timestampRanges.map(r => Prisma.sql`(t.\`timestamp\` >= ${r.gte} AND t.\`timestamp\` <= ${r.lte})`),
+        ' OR '
+      )})`
 
-  const transactions: any = await prisma.$queryRaw`
-    SELECT 
-      t.*, 
-      p.id AS paybuttonId, 
-      p.name AS paybuttonName, 
-      p.providerUserId AS paybuttonProviderUserId,
-      a.networkId as networkId,
-      JSON_ARRAYAGG(
-        JSON_OBJECT(
-          'priceId', pb.id,
-          'priceValue', pb.value,
-          'quoteId', pb.quoteId
-        )
-      ) AS prices,
-      JSON_ARRAYAGG(
-        IF(i.id IS NOT NULL,
-          JSON_OBJECT(
-            'id', i.id,
-            'invoiceNumber', i.invoiceNumber,
-            'userId', i.userId,
-            'amount', i.amount,
-            'description', i.description,
-            'recipientName', i.recipientName,
-            'recipientAddress', i.recipientAddress,
-            'customerName', i.customerName,
-            'customerAddress', i.customerAddress,
-            'createdAt', i.createdAt,
-            'updatedAt', i.updatedAt
-          ),
-          NULL
-        )
-      ) AS invoices
+  const rows = await prisma.$queryRaw<Array<{ id: string, paybuttonId: string, paybuttonName: string, paybuttonProviderUserId: string }>>(Prisma.sql`
+    SELECT
+      t.\`id\` AS id,
+      p.\`id\` AS paybuttonId,
+      p.\`name\` AS paybuttonName,
+      p.\`providerUserId\` AS paybuttonProviderUserId
     FROM \`Transaction\` t
-    INNER JOIN \`Address\` a ON t.\`addressId\` = a.\`id\`
-    INNER JOIN \`AddressesOnButtons\` ab ON a.\`id\` = ab.\`addressId\`
-    INNER JOIN \`Paybutton\` p ON ab.\`paybuttonId\` = p.\`id\`
-    LEFT JOIN \`PricesOnTransactions\` pt ON t.\`id\` = pt.\`transactionId\`
-    LEFT JOIN \`Price\` pb ON pt.\`priceId\` = pb.\`id\`
-    LEFT JOIN \`Invoice\` i ON i.\`transactionId\` = t.\`id\`
-    WHERE t.\`isPayment\` = TRUE
-    AND EXISTS (
-      SELECT 1
-      FROM \`AddressesOnUserProfiles\` au
-      WHERE au.\`addressId\` = a.\`id\`
-        AND au.\`userId\` = ${userId}
-    )
-    AND p.\`providerUserId\` = ${userId}
-    ${buttonFilter}
-    GROUP BY t.id, p.id
-    ORDER BY p.\`name\` ${order}
+    INNER JOIN \`AddressesOnButtons\` ab ON ab.\`addressId\` = t.\`addressId\`
+    INNER JOIN \`Paybutton\` p ON p.\`id\` = ab.\`paybuttonId\`
+    WHERE t.\`addressId\` IN (${Prisma.join(addressIds)})
+      AND t.\`isPayment\` = TRUE
+      AND p.\`providerUserId\` = ${userId}
+      ${buttonFilter}
+      ${rangeFilter}
+    ORDER BY p.\`name\` ${order}, p.\`id\` ${order}, t.\`timestamp\` DESC, t.\`id\` DESC
     LIMIT ${pageSize}
-    OFFSET ${offset};
-  `
+    OFFSET ${offset}
+  `)
+  if (rows.length === 0) return []
+
+  const { inputs, ...include } = includePaybuttonsAndPricesAndInvoices
+  const txs = await prisma.transaction.findMany({
+    where: { id: { in: [...new Set(rows.map(r => r.id))] } },
+    include
+  })
+  const txsById = new Map(txs.map(tx => [tx.id, tx]))
 
   const payments: Payment[] = []
-
-  transactions.forEach((tx: any) => {
-    const ret: QuoteValues = {
-      usd: new Prisma.Decimal(0),
-      cad: new Prisma.Decimal(0)
-    }
-    for (const p of JSON.parse(tx.prices)) {
-      if (p.quoteId === USD_QUOTE_ID) {
-        ret.usd = ret.usd.plus(p.priceValue * tx.amount)
-      }
-      if (p.quoteId === CAD_QUOTE_ID) {
-        ret.cad = ret.cad.plus(p.priceValue * tx.amount)
-      }
-    }
-    const buttonDisplayDataList: ButtonDisplayData[] = []
-    buttonDisplayDataList.push({
-      name: tx.paybuttonName,
-      id: tx.paybuttonId,
-      providerUserId: tx.paybuttonProviderUserId
-    })
-    let invoices = null
-    if (JSON.parse(tx.invoices).length > 0) {
-      invoices = JSON.parse(tx.invoices).filter((invoice: any) => {
-        return invoice !== null && invoice.userId === userId
-      })
-    }
-
-    if (tx.amount > 0) {
-      payments.push({
-        id: tx.id,
-        amount: tx.amount,
-        timestamp: tx.timestamp,
-        values: ret,
-        networkId: tx.networkId,
-        hash: tx.hash,
-        buttonDisplayDataList,
-        invoices
-      })
-    }
-  })
-
+  for (const row of rows) {
+    const tx = txsById.get(row.id)
+    if (tx === undefined) continue
+    const payment = generatePaymentFromTxWithInvoices(tx as unknown as TransactionWithAddressAndPricesAndInvoices, userId)
+    payment.buttonDisplayDataList = [{
+      name: row.paybuttonName,
+      id: row.paybuttonId,
+      providerUserId: row.paybuttonProviderUserId
+    }]
+    payments.push(payment)
+  }
   return payments
 }
 
@@ -1434,6 +1507,39 @@ export const generatePaymentFromTxWithInvoices = (tx: TransactionWithAddressAndP
   }
 }
 
+// Ids of the user's addresses, only those on one of `buttonIds` if given.
+async function fetchPaymentAddressIds (userId: string, buttonIds?: string[]): Promise<string[]> {
+  const where: Prisma.AddressWhereInput = { userProfiles: { some: { userId } } }
+  if (buttonIds !== undefined && buttonIds.length > 0) {
+    where.paybuttons = { some: { paybuttonId: { in: buttonIds } } }
+  }
+  const addresses = await prisma.address.findMany({ where, select: { id: true } })
+  return addresses.map(a => a.id)
+}
+
+// The timestamp ranges a payments listing is limited to: the date range if
+// given, else one range per year, else none (undefined).
+function getPaymentTimestampRanges (
+  timezone?: string,
+  years?: string[],
+  startDate?: string,
+  endDate?: string
+): TimestampRange[] | undefined {
+  if (startDate !== undefined && endDate !== undefined && startDate !== '' && endDate !== '') {
+    return [buildDateRange(new Date(startDate), new Date(endDate), timezone)]
+  }
+  if (years !== undefined && years.length > 0) {
+    return getYearFilters(years, timezone).map(f => f.timestamp as TimestampRange)
+  }
+  return undefined
+}
+
+function timestampRangesWhere (timestampRanges?: TimestampRange[]): Prisma.TransactionWhereInput {
+  if (timestampRanges === undefined) return {}
+  if (timestampRanges.length === 1) return { timestamp: timestampRanges[0] }
+  return { OR: timestampRanges.map(timestamp => ({ timestamp })) }
+}
+
 export async function fetchAllPaymentsByUserIdWithPagination (
   userId: string,
   page: number,
@@ -1447,40 +1553,14 @@ export async function fetchAllPaymentsByUserIdWithPagination (
   endDate?: string,
   includeInputs = false
 ): Promise<Payment[]> {
+  const timestampRanges = getPaymentTimestampRanges(timezone, years, startDate, endDate)
   if (orderBy === 'buttonDisplayDataList') {
     return await getPaymentsByUserIdOrderedByButtonName(
-      userId, page, pageSize, orderDesc, buttonIds
+      userId, page, pageSize, orderDesc, buttonIds, timestampRanges
     )
   }
   const orderByQuery = paymentOrderBy(orderBy, orderDesc)
-
-  const userAddresses = await prisma.address.findMany({
-    where: { userProfiles: { some: { userId } } },
-    select: { id: true }
-  })
-  const userAddressIds = userAddresses.map(a => a.id)
-
-  const where: Prisma.TransactionWhereInput = {
-    addressId: { in: userAddressIds },
-    isPayment: true
-  }
-
-  if (startDate !== undefined && endDate !== undefined && startDate !== '' && endDate !== '') {
-    Object.assign(where, getDateRangeFilter(new Date(startDate), new Date(endDate), timezone))
-  } else if (years !== undefined && years.length > 0) {
-    where.OR = getYearFilters(years, timezone)
-  }
-
-  if ((buttonIds !== undefined) && buttonIds.length > 0) {
-    const buttonAddresses = await prisma.address.findMany({
-      where: {
-        paybuttons: { some: { paybutton: { id: { in: buttonIds } } } },
-        id: { in: userAddressIds }
-      },
-      select: { id: true }
-    })
-    where.addressId = { in: buttonAddresses.map(a => a.id) }
-  }
+  const addressIds = await fetchPaymentAddressIds(userId, buttonIds)
 
   // Build include conditionally - exclude inputs by default unless explicitly requested
   const include = includeInputs
@@ -1490,23 +1570,37 @@ export async function fetchAllPaymentsByUserIdWithPagination (
         return rest
       })()
 
-  const transactions = await prisma.transaction.findMany({
-    where,
-    include,
-    orderBy: orderByQuery,
-    skip: page * Number(pageSize),
-    take: Number(pageSize)
-  })
-
-  const transformedData: Payment[] = []
-  for (let index = 0; index < transactions.length; index++) {
-    const tx = transactions[index]
-    if (Number(tx.amount) > 0) {
-      const payment = generatePaymentFromTxWithInvoices(tx as unknown as TransactionWithAddressAndPricesAndInvoices, userId)
-      transformedData.push(payment)
+  let transactions
+  if (isTimestampOrder(orderByQuery)) {
+    const ids = await fetchTxIdPageByTimestamp({
+      addressIds,
+      paymentsOnly: true,
+      timestampRanges,
+      offset: page * pageSize,
+      limit: pageSize,
+      desc: orderByQuery.timestamp === 'desc'
+    })
+    transactions = await fetchTransactionsInIdOrder(ids, include)
+  } else {
+    const where: Prisma.TransactionWhereInput = {
+      addressId: { in: addressIds },
+      isPayment: true,
+      ...timestampRangesWhere(timestampRanges)
     }
+    transactions = await prisma.transaction.findMany({
+      where,
+      include,
+      // id breaks ties, so payments with the same sort value keep their place
+      // from one page to the next.
+      orderBy: [orderByQuery, { id: orderDesc ? 'desc' : 'asc' }],
+      skip: page * pageSize,
+      take: pageSize
+    })
   }
-  return transformedData
+
+  return transactions.map(tx =>
+    generatePaymentFromTxWithInvoices(tx as unknown as TransactionWithAddressAndPricesAndInvoices, userId)
+  )
 }
 
 const buildDateRange = (
@@ -1637,45 +1731,55 @@ export const getFilteredTransactionCount = async (
   startDate?: string,
   endDate?: string
 ): Promise<number> => {
-  const userAddresses = await prisma.address.findMany({
-    where: { userProfiles: { some: { userId } } },
-    select: { id: true }
+  const addressIds = await fetchPaymentAddressIds(userId, buttonIds)
+  return await prisma.transaction.count({
+    where: {
+      addressId: { in: addressIds },
+      isPayment: true,
+      ...timestampRangesWhere(getPaymentTimestampRanges(timezone, years, startDate, endDate))
+    }
   })
-  const userAddressIds = userAddresses.map(a => a.id)
+}
 
-  const where: Prisma.TransactionWhereInput = {
-    addressId: { in: userAddressIds },
-    isPayment: true
-  }
-  if (buttonIds !== undefined && buttonIds.length > 0) {
-    const buttonAddresses = await prisma.address.findMany({
+// The UTC years the user received payments in.
+//
+// Each candidate year, between the user's first and last payment, is checked
+// with one probe of the (addressId, isPayment, timestamp) index, instead of
+// reading every tx of the user to collect their years.
+export const fetchDistinctPaymentYearsByUser = async (userId: string): Promise<number[]> => {
+  const addressIds = await fetchPaymentAddressIds(userId)
+  if (addressIds.length === 0) return []
+  const where: Prisma.TransactionWhereInput = { addressId: { in: addressIds }, isPayment: true }
+  // Grouped by address so that each MIN and MAX is a single index lookup
+  // ("Using index for group-by"); over all the addresses at once they would
+  // scan every payment.
+  const bounds = await prisma.$queryRaw<Array<{ first: number, last: number }>>(Prisma.sql`
+    SELECT MIN(\`timestamp\`) AS \`first\`, MAX(\`timestamp\`) AS \`last\`
+    FROM \`Transaction\`
+    WHERE \`addressId\` IN (${Prisma.join(addressIds)}) AND \`isPayment\` = TRUE
+    GROUP BY \`addressId\`
+  `)
+  if (bounds.length === 0) return []
+  const first = Math.min(...bounds.map(b => Number(b.first)))
+  const last = Math.max(...bounds.map(b => Number(b.last)))
+
+  const firstYear = new Date(first * 1000).getUTCFullYear()
+  const lastYear = new Date(last * 1000).getUTCFullYear()
+  const candidates: number[] = []
+  for (let year = firstYear; year <= lastYear; year++) candidates.push(year)
+  const found = await Promise.all(candidates.map(async (year) => {
+    if (year === firstYear || year === lastYear) return true
+    const payment = await prisma.transaction.findFirst({
       where: {
-        paybuttons: { some: { paybutton: { id: { in: buttonIds } } } },
-        id: { in: userAddressIds }
+        ...where,
+        timestamp: {
+          gte: Date.UTC(year, 0, 1) / 1000,
+          lt: Date.UTC(year + 1, 0, 1) / 1000
+        }
       },
       select: { id: true }
     })
-    where.addressId = { in: buttonAddresses.map(a => a.id) }
-  }
-
-  if (startDate !== undefined && endDate !== undefined && startDate !== '' && endDate !== '') {
-    Object.assign(where, getDateRangeFilter(new Date(startDate), new Date(endDate), timezone))
-  } else if (years !== undefined && years.length > 0) {
-    where.OR = getYearFilters(years, timezone)
-  }
-
-  return await prisma.transaction.count({ where })
-}
-
-export const fetchDistinctPaymentYearsByUser = async (userId: string): Promise<number[]> => {
-  const years = await prisma.$queryRaw<Array<{ year: number }>>`
-    SELECT DISTINCT YEAR(FROM_UNIXTIME(t.timestamp)) AS year
-    FROM Transaction t
-    JOIN Address a ON a.id = t.addressId
-    JOIN AddressesOnUserProfiles ap ON ap.addressId = a.id
-    WHERE ap.userId = ${userId}
-    ORDER BY year ASC
-  `
-
-  return years.map(y => y.year)
+    return payment !== null
+  }))
+  return candidates.filter((_, i) => found[i])
 }

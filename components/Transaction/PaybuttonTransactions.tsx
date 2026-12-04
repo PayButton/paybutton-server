@@ -25,14 +25,15 @@ interface IProps {
 
 function fetchTransactionsByPaybuttonId (paybuttonId: string): (page: number, pageSize: number, orderBy: string, orderDesc: boolean) => Promise<DataGetterReturn> {
   return async (page: number, pageSize: number, orderBy: string, orderDesc: boolean) => {
-    const response = await fetch(`/api/paybutton/transactions/${paybuttonId}?page=${page}&pageSize=${pageSize}&orderBy=${orderBy}&orderDesc=${String(orderDesc)}`, {
-      headers: {
-        Timezone: moment.tz.guess()
-      }
-    })
-    const responseCount = await fetch(`/api/paybutton/transactions/count/${paybuttonId}`)
-    const transactions = await response.json()
-    const count = await responseCount.json()
+    const [transactions, count] = await Promise.all([
+      fetch(`/api/paybutton/transactions/${paybuttonId}?page=${page}&pageSize=${pageSize}&orderBy=${orderBy}&orderDesc=${String(orderDesc)}`, {
+        headers: {
+          Timezone: moment.tz.guess()
+        }
+      }).then(async response => await response.json()),
+      fetch(`/api/paybutton/transactions/count/${paybuttonId}`)
+        .then(async responseCount => await responseCount.json())
+    ])
     return {
       data: transactions.transactions,
       totalCount: count
