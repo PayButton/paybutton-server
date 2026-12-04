@@ -75,6 +75,7 @@ jest.mock('constants/mail', () => ({
 
 jest.mock('utils/index', () => ({
   __esModule: true,
+  sortByAmountDesc: jest.requireActual('utils/index').sortByAmountDesc,
   runAsyncInBatches: jest.fn(async (_name: string, runners: Array<() => Promise<void>>, _concurrency: number) => {
     for (const r of runners) { await r() }
   })
@@ -401,6 +402,26 @@ describe('executeAddressTriggers end-to-end (soft-deleted triggers ignored)', ()
     const updatesByUser: Record<string, unknown> = Object.fromEntries(updates.map((u: any) => [u.where.id, u.data]))
     expect(updatesByUser.userA).toMatchObject({ emailCredits: { decrement: 1 }, postCredits: { decrement: 1 } })
     expect(updatesByUser.userB).toMatchObject({ postCredits: { decrement: 1 } })
+  })
+
+  it('passes inputAddresses to the post data sorted by amount DESC', async () => {
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([tPostB] as any)
+    const inputs = [
+      { address: 'ecash:qsmall', amount: new Prisma.Decimal(1) },
+      { address: 'ecash:qbig', amount: new Prisma.Decimal(500) },
+      { address: 'ecash:qmid', amount: new Prisma.Decimal('10.5') },
+      { address: 'ecash:qmid2', amount: new Prisma.Decimal('10.5') }
+    ]
+    const broadcast = { address: primaryAddr, txs: [{ ...txItem, inputAddresses: inputs }] }
+    mockedParse.mockClear()
+    await executeAddressTriggers(broadcast as any, 1)
+
+    expect(mockedParse).toHaveBeenCalled()
+    const params = mockedParse.mock.calls[0][0].postDataParameters
+    expect(params.inputAddresses?.map((i: { address: string }) => i.address))
+      .toEqual(['ecash:qbig', 'ecash:qmid', 'ecash:qmid2', 'ecash:qsmall'])
+    // the transaction itself is left untouched
+    expect(inputs[0].address).toBe('ecash:qsmall')
   })
 
   it('out-of-credits appends error logs for overflow tasks', async () => {

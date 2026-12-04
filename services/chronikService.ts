@@ -28,7 +28,7 @@ import {
 } from './clientPaymentService'
 import { Address, Prisma, ClientPaymentStatus } from '@prisma/client'
 import xecaddr from 'xecaddrjs'
-import { getAddressPrefix, satoshisToUnit } from 'utils/index'
+import { getAddressPrefix, satoshisToUnit, sortByAmountDesc } from 'utils/index'
 import { fetchAddressesArray, fetchAllAddressesForNetworkId, getEarliestUnconfirmedTxTimestampForAddress, getLatestConfirmedTxTimestampForAddress, setSyncing, setSyncingBatch, updateLastSynced } from './addressService'
 import * as ws from 'ws'
 import { BroadcastTxData } from 'ws-service/types'
@@ -861,6 +861,8 @@ export class ChronikBlockchainClient {
     }
   }
 
+  // One entry per input address with the total it contributed, sorted by that
+  // amount DESC (ties keep input order); `index` is the position in that order.
   private getSortedInputAddresses (transaction: Tx): Array<{address: string, index: number, amount: Prisma.Decimal}> {
     const addressSatsMap = new Map<string, bigint>()
     transaction.inputs.forEach((inp) => {
@@ -873,15 +875,11 @@ export class ChronikBlockchainClient {
     const unitDivisor = this.networkId === XEC_NETWORK_ID
       ? 1e2
       : (this.networkId === BCH_NETWORK_ID ? 1e8 : 1)
-    const result: Array<{address: string, index: number, amount: Prisma.Decimal}> = []
-    let index = 0
-    for (const [address, sats] of addressSatsMap.entries()) {
-      const decimal = new Prisma.Decimal(sats.toString())
-      const amount = decimal.dividedBy(unitDivisor)
-      result.push({ address, index, amount })
-      index++
-    }
-    return result
+    const totals = [...addressSatsMap.entries()].map(([address, sats]) => ({
+      address,
+      amount: new Prisma.Decimal(sats.toString()).dividedBy(unitDivisor)
+    }))
+    return sortByAmountDesc(totals).map(({ address, amount }, index) => ({ address, index, amount }))
   }
 
   private getSortedOutputAddresses (transaction: Tx): Array<{address: string, index: number, amount: Prisma.Decimal}> {

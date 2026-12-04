@@ -354,6 +354,48 @@ describe('outputScriptToAddress tests', () => {
 // Mock environment variables for ChronikBlockchainClient tests
 const originalEnv = process.env
 
+describe('getSortedInputAddresses', () => {
+  const script = (hash160: string): string => '76a914' + hash160 + '88ac'
+  const hashA = 'c5d2460186f7233c927e7db2dcc703c0e500b653'
+  const hashB = '1111111111111111111111111111111111111111'
+  const hashC = '2222222222222222222222222222222222222222'
+
+  it('aggregates per address and sorts by amount DESC', () => {
+    const client = new ChronikBlockchainClient('ecash') as any
+    const tx = {
+      inputs: [
+        { outputScript: script(hashA), sats: 1000n },
+        { outputScript: script(hashB), sats: 50000000n },
+        { outputScript: script(hashC), sats: 30000n },
+        { outputScript: script(hashA), sats: 40000n },
+        { outputScript: undefined, sats: 99999999n }
+      ]
+    }
+    const result = client.getSortedInputAddresses(tx)
+    const addrA = outputScriptToAddress('ecash', script(hashA))
+    const addrB = outputScriptToAddress('ecash', script(hashB))
+    const addrC = outputScriptToAddress('ecash', script(hashC))
+    expect(result.map((r: any) => r.address)).toEqual([addrB, addrA, addrC])
+    expect(result.map((r: any) => r.amount.toString())).toEqual(['500000', '410', '300'])
+    expect(result.map((r: any) => r.index)).toEqual([0, 1, 2])
+  })
+
+  it('keeps input order for equal amounts', () => {
+    const client = new ChronikBlockchainClient('ecash') as any
+    const tx = {
+      inputs: [
+        { outputScript: script(hashC), sats: 100n },
+        { outputScript: script(hashA), sats: 100n }
+      ]
+    }
+    const result = client.getSortedInputAddresses(tx)
+    expect(result.map((r: any) => r.address)).toEqual([
+      outputScriptToAddress('ecash', script(hashC)),
+      outputScriptToAddress('ecash', script(hashA))
+    ])
+  })
+})
+
 describe('ChronikBlockchainClient tests', () => {
   beforeEach(() => {
     jest.clearAllMocks()
