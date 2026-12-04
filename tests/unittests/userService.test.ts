@@ -147,3 +147,78 @@ describe('fetchUsersForAddresses', () => {
     expect(prismaMock.userProfile.findMany).not.toHaveBeenCalled()
   })
 })
+
+describe('daily trigger credits', () => {
+  const now = new Date('2026-03-05T15:30:00Z')
+  const proSettings = {
+    proDailyEmailLimit: 100,
+    standardDailyEmailLimit: 5,
+    proDailyPostLimit: Infinity,
+    standardDailyPostLimit: 3
+  }
+
+  beforeEach(() => {
+    jest.resetModules()
+    jest.doMock('config', () => ({ __esModule: true, default: { proSettings } }))
+  })
+
+  it('getTriggerCreditsDayStart returns 00:00 UTC of the day', () => {
+    expect(userService.getTriggerCreditsDayStart(now).toISOString()).toBe('2026-03-05T00:00:00.000Z')
+  })
+
+  it('refills credits not refilled today to the pro and standard daily limits', async () => {
+    const { refreshUsersTriggerCredits } = await import('services/userService')
+    const { default: prismaClient } = await import('prisma-local/clientInstance')
+    const updateMany = jest.fn(async () => ({ count: 1 }))
+    const findMany = jest.fn(async () => [{ id: 'u1', emailCredits: 5, postCredits: 3 }])
+    prismaClient.userProfile.updateMany = updateMany as any
+    prismaClient.userProfile.findMany = findMany as any
+
+    const result = await refreshUsersTriggerCredits(['u1', 'u1'], now)
+
+    expect(result).toEqual([{ id: 'u1', emailCredits: 5, postCredits: 3 }])
+    expect(updateMany).toHaveBeenCalledTimes(2)
+    const notRefilledToday = {
+      id: { in: ['u1'] },
+      OR: [
+        { triggerCreditsResetAt: null },
+        { triggerCreditsResetAt: { lt: new Date('2026-03-05T00:00:00Z') } }
+      ]
+    }
+    expect(updateMany).toHaveBeenCalledWith({
+      where: { AND: [notRefilledToday, { proUntil: { gt: now } }] },
+      // unlimited is stored as the max credits
+      data: { emailCredits: 100, postCredits: 2147483647, triggerCreditsResetAt: now }
+    })
+    expect(updateMany).toHaveBeenCalledWith({
+      where: { AND: [notRefilledToday, { OR: [{ proUntil: null }, { proUntil: { lte: now } }] }] },
+      data: { emailCredits: 5, postCredits: 3, triggerCreditsResetAt: now }
+    })
+    expect(findMany).toHaveBeenCalledWith({
+      where: { id: { in: ['u1'] } },
+      select: { id: true, emailCredits: true, postCredits: true }
+    })
+  })
+
+  it('does nothing for no users', async () => {
+    const { refreshUsersTriggerCredits } = await import('services/userService')
+    const { default: prismaClient } = await import('prisma-local/clientInstance')
+    const updateMany = jest.fn()
+    prismaClient.userProfile.updateMany = updateMany as any
+    expect(await refreshUsersTriggerCredits([], now)).toEqual([])
+    expect(updateMany).not.toHaveBeenCalled()
+  })
+
+  it('getUserTriggerCreditsUsage reports what was sent today', async () => {
+    const { getUserTriggerCreditsUsage } = await import('services/userService')
+    const standard: any = { proUntil: null, emailCredits: 2, postCredits: 3 }
+    expect(getUserTriggerCreditsUsage(standard, 'SendEmail')).toEqual({ limit: 5, remaining: 2, sentToday: 3 })
+    expect(getUserTriggerCreditsUsage(standard, 'PostData')).toEqual({ limit: 3, remaining: 3, sentToday: 0 })
+    // more credits than the limit (e.g. PRO just expired) is not negative usage
+    expect(getUserTriggerCreditsUsage({ ...standard, emailCredits: 50 }, 'SendEmail').sentToday).toBe(0)
+
+    const pro: any = { proUntil: new Date(Date.now() + 100000), emailCredits: 100, postCredits: 2147483640 }
+    expect(getUserTriggerCreditsUsage(pro, 'SendEmail')).toEqual({ limit: 100, remaining: 100, sentToday: 0 })
+    expect(getUserTriggerCreditsUsage(pro, 'PostData')).toEqual({ limit: undefined, remaining: 2147483640, sentToday: 7 })
+  })
+})
