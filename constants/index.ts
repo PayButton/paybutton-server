@@ -413,3 +413,16 @@ export const MAX_TXS_PER_ADDRESS = 250000
 
 // Will look for this many days before to check if there are gaps in prices
 export const N_DAYS_LOOK_FOR_PRICE_GAPS = 30
+
+// Interval for verifying unconfirmed transactions (30 minutes)
+export const UNCONFIRMED_TX_CHECK_INTERVAL = 30 * 60 * 1000
+// Unconfirmed txs seen more recently than this are left to the chronik
+// websocket handlers, which normally confirm them with the next block.
+export const UNCONFIRMED_TX_CHECK_MIN_AGE_SECONDS = 30 * 60
+// At most this many unconfirmed txs (oldest first) are looked up on chronik per
+// run, one at a time, so a large backlog is worked through over several runs
+// instead of firing thousands of requests at once.
+export const UNCONFIRMED_TX_CHECK_MAX_PER_RUN = 500
+// Txs still in the mempool after this long are logged as a warning: they should
+// have been either confirmed or dropped by then.
+export const UNCONFIRMED_TX_STALE_WARNING_AGE_SECONDS = 24 * 60 * 60

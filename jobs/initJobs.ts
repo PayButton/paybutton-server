@@ -1,8 +1,8 @@
-import { CLIENT_PAYMENT_EXPIRATION_TIME, CURRENT_PRICE_REPEAT_DELAY, PAYMENT_SUMMARY_REBUILD_REPEAT_DELAY, PRICE_LINKING_REPEAT_DELAY, TRIGGER_POST_RETRY_QUEUE_NAME } from 'constants/index'
+import { CLIENT_PAYMENT_EXPIRATION_TIME, CURRENT_PRICE_REPEAT_DELAY, PAYMENT_SUMMARY_REBUILD_REPEAT_DELAY, PRICE_LINKING_REPEAT_DELAY, TRIGGER_POST_RETRY_QUEUE_NAME, UNCONFIRMED_TX_CHECK_INTERVAL } from 'constants/index'
 import { Queue } from 'bullmq'
 import { redisBullMQ } from 'redis/clientInstance'
 import EventEmitter from 'events'
-import { syncCurrentPricesWorker, syncBlockchainAndPricesWorker, cleanupClientPaymentsWorker, linkUnpricedTransactionsWorker, rebuildPaymentSummariesWorker, triggerPostRetriesWorker } from './workers'
+import { syncCurrentPricesWorker, syncBlockchainAndPricesWorker, cleanupClientPaymentsWorker, linkUnpricedTransactionsWorker, rebuildPaymentSummariesWorker, triggerPostRetriesWorker, verifyUnconfirmedTransactionsWorker } from './workers'
 
 EventEmitter.defaultMaxListeners = 20
 
@@ -13,12 +13,14 @@ const main = async (): Promise<void> => {
   const cleanupQueue = new Queue('clientPaymentCleanup', { connection: redisBullMQ })
   const priceLinkingQueue = new Queue('priceLinking', { connection: redisBullMQ })
   const paymentSummariesQueue = new Queue('paymentSummaries', { connection: redisBullMQ })
+  const unconfirmedTxQueue = new Queue('unconfirmedTxVerification', { connection: redisBullMQ })
 
   await pricesQueue.obliterate({ force: true })
   await blockchainQueue.obliterate({ force: true })
   await cleanupQueue.obliterate({ force: true })
   await priceLinkingQueue.obliterate({ force: true })
   await paymentSummariesQueue.obliterate({ force: true })
+  await unconfirmedTxQueue.obliterate({ force: true })
 
   // Not obliterated: pending retries of failed payment triggers must survive restarts.
   await triggerPostRetriesWorker(TRIGGER_POST_RETRY_QUEUE_NAME)
@@ -96,6 +98,21 @@ const main = async (): Promise<void> => {
     }
   )
   await rebuildPaymentSummariesWorker(paymentSummariesQueue.name)
+
+  await unconfirmedTxQueue.add(
+    'verifyUnconfirmedTransactions',
+    {},
+    {
+      jobId: 'verifyUnconfirmedTransactions',
+      removeOnComplete: true,
+      removeOnFail: true,
+      repeat: {
+        every: UNCONFIRMED_TX_CHECK_INTERVAL
+      }
+    }
+  )
+
+  await verifyUnconfirmedTransactionsWorker(unconfirmedTxQueue.name)
 }
 
 void main()
