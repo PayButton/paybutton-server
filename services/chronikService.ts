@@ -1,7 +1,7 @@
 import { BlockInfo, ChronikClient, ConnectionStrategy, ScriptUtxo, Tx, WsConfig, WsEndpoint, WsMsgClient, WsSubScriptClient } from 'chronik-client'
 import { encodeCashAddress, decodeCashAddress } from 'ecashaddrjs'
 import { AddressWithTransaction, BlockchainInfo, TransactionDetails, ProcessedMessages, SubbedAddressesLog, SyncAndSubscriptionReturn, SubscriptionReturn, SimpleBlockInfo, UnconfirmedTxRecheckResult } from 'types/chronikTypes'
-import { CHRONIK_MESSAGE_CACHE_DELAY, RESPONSE_MESSAGES, XEC_TIMESTAMP_THRESHOLD, XEC_NETWORK_ID, BCH_NETWORK_ID, BCH_TIMESTAMP_THRESHOLD, CHRONIK_FETCH_N_TXS_PER_PAGE, KeyValueT, NETWORK_IDS_FROM_SLUGS, SOCKET_MESSAGES, NETWORK_IDS, NETWORK_TICKERS, MainNetworkSlugsType, MAX_MEMPOOL_TXS_TO_PROCESS_AT_A_TIME, MAX_CONFIRMED_TXS_TO_PROCESS_AT_A_TIME, MEMPOOL_PROCESS_DELAY, CONFIRMED_TX_PROCESS_DELAY, CHRONIK_INITIALIZATION_DELAY, CHRONIK_SYNCING_WAIT_TIMEOUT_MS, LATENCY_TEST_CHECK_DELAY, INITIAL_ADDRESS_SYNC_FETCH_CONCURRENTLY, TX_EMIT_BATCH_SIZE, DB_COMMIT_BATCH_SIZE, MAX_TXS_PER_ADDRESS, TX_BATCH_POLLING_DELAY, SLOW_ADDRESS_SYNC_LOG_THRESHOLD, SLOWEST_ADDRESSES_TO_LOG, CHRONIK_HTTP_MAX_TRIES, CHRONIK_HTTP_BASE_DELAY_MS, CHRONIK_WS_BASE_DELAY_MS, CHRONIK_WS_MAX_DELAY_MS } from 'constants/index'
+import { CHRONIK_MESSAGE_CACHE_DELAY, RESPONSE_MESSAGES, XEC_TIMESTAMP_THRESHOLD, XEC_NETWORK_ID, BCH_NETWORK_ID, BCH_TIMESTAMP_THRESHOLD, CHRONIK_FETCH_N_TXS_PER_PAGE, KeyValueT, NETWORK_IDS_FROM_SLUGS, SOCKET_MESSAGES, NETWORK_IDS, NETWORK_TICKERS, MainNetworkSlugsType, MAX_MEMPOOL_TXS_TO_PROCESS_AT_A_TIME, MAX_CONFIRMED_TXS_TO_PROCESS_AT_A_TIME, MEMPOOL_PROCESS_DELAY, CONFIRMED_TX_PROCESS_DELAY, CHRONIK_INITIALIZATION_DELAY, CHRONIK_SYNCING_WAIT_TIMEOUT_MS, LATENCY_TEST_CHECK_DELAY, INITIAL_ADDRESS_SYNC_FETCH_CONCURRENTLY, TX_EMIT_BATCH_SIZE, DB_COMMIT_BATCH_SIZE, MAX_TXS_PER_ADDRESS, TX_BATCH_POLLING_DELAY, SLOW_ADDRESS_SYNC_LOG_THRESHOLD, SLOWEST_ADDRESSES_TO_LOG, CHRONIK_HTTP_MAX_TRIES, CHRONIK_HTTP_BASE_DELAY_MS, CHRONIK_WS_BASE_DELAY_MS, CHRONIK_WS_MAX_DELAY_MS, CHRONIK_HTTP_ATTEMPT_TIMEOUT_MS, CHRONIK_REQUEST_TIMEOUT_MS, CHRONIK_UNAVAILABLE_BACKOFF_MS } from 'constants/index'
 import { productionAddresses } from 'prisma-local/seeds/addresses'
 import prisma from 'prisma-local/clientInstance'
 import {
@@ -32,7 +32,6 @@ import { getAddressPrefix, satoshisToUnit, sortByAmountDesc } from 'utils/index'
 import { fetchAddressesArray, fetchAllAddressesForNetworkId, getEarliestUnconfirmedTxTimestampForAddress, getLatestConfirmedTxTimestampForAddress, setSyncing, setSyncingBatch, updateLastSynced } from './addressService'
 import * as ws from 'ws'
 import { BroadcastTxData } from 'ws-service/types'
-import { withTimeout } from 'utils/timeout'
 import config from 'config'
 import { SyncProgressTracker } from 'redis/syncProgress'
 import io, { Socket } from 'socket.io-client'
@@ -43,6 +42,29 @@ import { appendTxsToFile } from 'prisma-local/seeds/transactions'
 import { PHASE_PRODUCTION_BUILD } from 'next/dist/shared/lib/constants'
 import { AddressType } from 'ecashaddrjs/dist/types'
 import { DecimalJsLike } from '@prisma/client/runtime/library'
+import { TimeoutError, withTimeout } from 'utils/timeout'
+
+// Thrown by chronik-client once every configured server failed to answer.
+const ALL_CHRONIK_SERVERS_DOWN_MESSAGE = 'Error connecting to known Chronik instances'
+
+export class ChronikUnavailableError extends Error {
+  networkSlug: string
+
+  constructor (networkSlug: string) {
+    super(RESPONSE_MESSAGES.CHRONIK_UNAVAILABLE_503.message)
+    this.name = 'ChronikUnavailableError'
+    this.networkSlug = networkSlug
+  }
+}
+
+// Whether `err` means chronik couldn't be reached at all (every server down,
+// unresponsive, or the client not set up yet), as opposed to chronik answering
+// with an error such as an unknown txid.
+export function isChronikUnavailableError (err: unknown): boolean {
+  return err instanceof ChronikUnavailableError ||
+    err instanceof TimeoutError ||
+    (err instanceof Error && err.message === ALL_CHRONIK_SERVERS_DOWN_MESSAGE)
+}
 
 const decoder = new TextDecoder()
 
@@ -191,15 +213,24 @@ export class ChronikBlockchainClient {
       this.mempoolTxsBeingProcessed = 0
       this.networkSlug = networkSlug
       this.networkId = NETWORK_IDS_FROM_SLUGS[networkSlug]
-      this.chronik = await ChronikClient.useStrategy(
-        ConnectionStrategy.ClosestFirst,
-        config.networkBlockchainURLs[networkSlug]
-      )
-      this.latencyTestFinished = true
       this.CHRONIK_MSG_PREFIX = `[CHRONIK — ${networkSlug}]`
       this.confirmedTxsHashesFromLastBlock = []
-      this.openWs()
       this.lastProcessedMessages = { confirmed: {}, unconfirmed: {} }
+      try {
+        // Doesn't throw when the servers are down (it then keeps their order).
+        this.chronik = await ChronikClient.useStrategy(
+          ConnectionStrategy.ClosestFirst,
+          config.networkBlockchainURLs[networkSlug]
+        )
+      } catch (err: any) {
+        // Left unset, chronik calls fail as unavailable; without this the
+        // startup waiting on the latency test would hang forever.
+        console.error(`${this.CHRONIK_MSG_PREFIX}: Failed to set up the chronik client: ${err?.message as string}`)
+      }
+      this.latencyTestFinished = true
+      if (this.chronik !== undefined) {
+        this.openWs()
+      }
       this.wsEndpoint = io(`${config.wsBaseURL}/broadcast`, {
         query: {
           key: process.env.WS_AUTH_KEY
@@ -245,7 +276,9 @@ export class ChronikBlockchainClient {
         await endpoint.waitForOpen()
         if (!this.isCurrentWs(generation)) return
         console.log(`${this.CHRONIK_MSG_PREFIX}: WebSocket connected.`)
-        if (this.wsHasConnected) {
+        // Also after a first connection that only worked after failing (chronik
+        // was down at startup): txs from the outage were missed the same way.
+        if (this.wsHasConnected || attempt > 1) {
           void this.backfillAfterReconnect()
         }
         this.wsHasConnected = true
@@ -308,6 +341,10 @@ export class ChronikBlockchainClient {
   }
 
   public getUrls (): string[] {
+    // The client only exists once the startup latency test finished.
+    if (this.chronik === undefined) {
+      return config.networkBlockchainURLs[this.networkSlug] ?? []
+    }
     return this.chronik.proxyInterface().getEndpointArray().map(e => e.url)
   }
 
@@ -357,6 +394,7 @@ export class ChronikBlockchainClient {
   }
 
   public getSubscribedAddresses (): string[] {
+    if (this.chronikWSEndpoint === undefined) return []
     const ret = this.chronikWSEndpoint.subs.scripts.map((script: WsSubScriptClient) => fromHash160(this.networkSlug, script.scriptType as AddressType, script.payload))
     return [...new Set(ret)]
   }
@@ -390,9 +428,14 @@ export class ChronikBlockchainClient {
     tries = CHRONIK_HTTP_MAX_TRIES,
     delayMs = CHRONIK_HTTP_BASE_DELAY_MS
   ): Promise<T> {
+    if (this.chronik === undefined) {
+      throw new ChronikUnavailableError(this.networkSlug)
+    }
+    // chronik-client's HTTP calls have no timeout, so bound each attempt here.
+    const attempt = async (): Promise<T> => await withTimeout(fn(), CHRONIK_HTTP_ATTEMPT_TIMEOUT_MS, `${this.networkSlug} ${label}`)
     for (let i = 0; i < tries - 1; i++) {
       try {
-        return await fn()
+        return await attempt()
       } catch (e: unknown) {
         const delay = delayMs * Math.pow(2, i)
         const errMsg = e instanceof Error ? e.message : String(e)
@@ -404,7 +447,7 @@ export class ChronikBlockchainClient {
       }
     }
 
-    return await fn()
+    return await attempt()
   }
 
   async getBlockchainInfo (networkSlug: string): Promise<BlockchainInfo> {
@@ -891,7 +934,13 @@ export class ChronikBlockchainClient {
 
   private getWsConfig (generation: number): WsConfig {
     return {
-      onMessage: (msg: WsMsgClient) => { void this.processWsMessage(msg) },
+      // A handler failing (e.g. chronik going down mid-block) must not become an
+      // unhandled rejection, which would kill the jobs process.
+      onMessage: (msg: WsMsgClient) => {
+        this.processWsMessage(msg).catch((err: any) => {
+          console.error(`${this.CHRONIK_MSG_PREFIX}: Failed to process ${msg.type} WebSocket message: ${err?.message as string}`)
+        })
+      },
       onError: (e: ws.ErrorEvent) => { console.log(`${this.CHRONIK_MSG_PREFIX}: Chronik webSocket error, type: ${e.type} | message: ${e.message} | error: ${e.error as string}`) },
       onConnect: (_: ws.Event) => { console.log(`${this.CHRONIK_MSG_PREFIX}: Chronik webSocket connection (re)established.`) },
       // chronik-client's own reconnect is unreliable: a socket error marks the
@@ -1597,6 +1646,15 @@ export class ChronikBlockchainClient {
    * the sync failed in a way that leaves that unknown.
    */
   public async syncMissedTransactions (progress?: SyncProgressTracker): Promise<string[] | undefined> {
+    // With chronik down, every address would only fail after its own retries,
+    // holding up the jobs that wait for this sync. Skip it instead: the web
+    // process syncs the subscribed addresses once its WebSocket gets through.
+    try {
+      await this.getBlockchainInfo(this.networkSlug)
+    } catch (err: any) {
+      console.error(`${this.CHRONIK_MSG_PREFIX}: chronik unreachable (${err.message as string}), skipping missed transactions sync.`)
+      return []
+    }
     const addresses = await fetchAllAddressesForNetworkId(this.networkId)
     try {
       const { failedAddressesWithErrors, successfulAddressesWithCount, changedAddresses } = await this.syncAddresses(addresses, true, false, progress)
@@ -1693,6 +1751,8 @@ export function outputScriptToAddress (networkSlug: string, outputScript: string
 class MultiBlockchainClient {
   private clients!: Record<MainNetworkSlugsType, ChronikBlockchainClient>
   public initializing: boolean
+  // Per network, until when web requests fail fast because chronik was just found unavailable.
+  private readonly unavailableUntil: Partial<Record<string, number>> = {}
 
   constructor () {
     console.log('Initializing MultiBlockchainClient...')
@@ -1788,8 +1848,12 @@ class MultiBlockchainClient {
           (address) => address.networkId === NETWORK_IDS[NETWORK_TICKERS[networkSlug]]
         )
         const client = this.clients[networkSlug as MainNetworkSlugsType]
-        const thisNetworkRes = await client.subscribeAddresses(addressesOfNetwork)
-        failedAddressesWithErrors = { ...failedAddressesWithErrors, ...thisNetworkRes.failedAddressesWithErrors }
+        try {
+          const thisNetworkRes = await client.subscribeAddresses(addressesOfNetwork)
+          failedAddressesWithErrors = { ...failedAddressesWithErrors, ...thisNetworkRes.failedAddressesWithErrors }
+        } catch (err: any) {
+          for (const a of addressesOfNetwork) failedAddressesWithErrors[a.address] = err.message
+        }
       })
     )
     Object.keys(failedAddressesWithErrors).forEach((addr) => {
@@ -1804,7 +1868,18 @@ class MultiBlockchainClient {
 
     for (const networkSlug of Object.keys(this.clients)) {
       const thisNetworkAddresses = addresses.filter(a => a.networkId === NETWORK_IDS_FROM_SLUGS[networkSlug])
-      const ret = await this.clients[networkSlug as MainNetworkSlugsType].syncAddresses(thisNetworkAddresses, runTriggers)
+      let ret: SyncAndSubscriptionReturn
+      try {
+        ret = await this.clients[networkSlug as MainNetworkSlugsType].syncAddresses(thisNetworkAddresses, runTriggers)
+      } catch (err: any) {
+        // One network failing (e.g. its chronik being down) must not lose the other's results.
+        console.error(`[CHRONIK — ${networkSlug}]: Failed to sync ${thisNetworkAddresses.length} addresses: ${err.message as string}`)
+        ret = {
+          failedAddressesWithErrors: Object.fromEntries(thisNetworkAddresses.map(a => [a.address, err.message])),
+          successfulAddressesWithCount: {},
+          changedAddresses: undefined
+        }
+      }
       failedAddressesWithErrors = { ...failedAddressesWithErrors, ...ret.failedAddressesWithErrors }
       successfulAddressesWithCount = { ...successfulAddressesWithCount, ...ret.successfulAddressesWithCount }
       // Unknown for one network means unknown overall.
@@ -1819,8 +1894,35 @@ class MultiBlockchainClient {
     }
   }
 
+  // For chronik calls made while answering a web request: bounded by
+  // CHRONIK_REQUEST_TIMEOUT_MS, and failing with ChronikUnavailableError (right
+  // away, for a while after one) when the network's chronik can't be reached,
+  // so requests get a prompt error instead of piling up behind a dead server.
+  private async requestChronik<T> (networkSlug: string, label: string, fn: (client: ChronikBlockchainClient) => Promise<T>): Promise<T> {
+    const client = this.clients[networkSlug as MainNetworkSlugsType]
+    if (client === undefined) {
+      throw new Error(RESPONSE_MESSAGES.INVALID_NETWORK_SLUG_400.message)
+    }
+    const until = this.unavailableUntil[networkSlug]
+    if (until !== undefined && Date.now() < until) {
+      throw new ChronikUnavailableError(networkSlug)
+    }
+    try {
+      const ret = await withTimeout(fn(client), CHRONIK_REQUEST_TIMEOUT_MS, `${networkSlug} ${label}`)
+      this.unavailableUntil[networkSlug] = undefined
+      return ret
+    } catch (err: any) {
+      if (isChronikUnavailableError(err)) {
+        console.error(`[CHRONIK — ${networkSlug}]: ${label} failed, chronik unavailable: ${err.message as string}`)
+        this.unavailableUntil[networkSlug] = Date.now() + CHRONIK_UNAVAILABLE_BACKOFF_MS
+        throw new ChronikUnavailableError(networkSlug)
+      }
+      throw err
+    }
+  }
+
   public async getTransactionDetails (hash: string, networkSlug: string): Promise<TransactionDetails> {
-    return await this.clients[networkSlug as MainNetworkSlugsType].getTransactionDetails(hash)
+    return await this.requestChronik(networkSlug, `tx ${hash}`, async (c) => await c.getTransactionDetails(hash))
   }
 
   public async recheckUnconfirmedTransaction (hash: string, networkSlug: string): Promise<UnconfirmedTxRecheckResult> {
@@ -1833,12 +1935,12 @@ class MultiBlockchainClient {
   }
 
   public async getLastBlockTimestamp (networkSlug: string): Promise<number> {
-    return await this.clients[networkSlug as MainNetworkSlugsType].getLastBlockTimestamp()
+    return await this.requestChronik(networkSlug, 'last block timestamp', async (c) => await c.getLastBlockTimestamp())
   }
 
   public async getBalance (address: string): Promise<bigint> {
     const networkSlug = getAddressPrefix(address)
-    return await this.clients[networkSlug as MainNetworkSlugsType].getBalance(address)
+    return await this.requestChronik(networkSlug, `balance ${address}`, async (c) => await c.getBalance(address))
   }
 
   /**
@@ -1853,11 +1955,22 @@ class MultiBlockchainClient {
     return [...bch, ...xec]
   }
 
+  // Callers fire this and forget it, so it never rejects: failures are logged
+  // and reported per address.
   public async syncAndSubscribeAddresses (addresses: Address[]): Promise<SyncAndSubscriptionReturn> {
-    await this.subscribeAddresses(addresses)
-    const result = await this.syncAddresses(addresses)
-    await this.finalizeOnDemandSync(addresses)
-    return result
+    try {
+      await this.subscribeAddresses(addresses)
+      const result = await this.syncAddresses(addresses)
+      await this.finalizeOnDemandSync(addresses)
+      return result
+    } catch (err: any) {
+      console.error(`[CHRONIK]: Failed to sync and subscribe ${addresses.length} addresses: ${err.message as string}`)
+      return {
+        failedAddressesWithErrors: Object.fromEntries(addresses.map(a => [a.address, err.message])),
+        successfulAddressesWithCount: {},
+        changedAddresses: undefined
+      }
+    }
   }
 
   // syncAddresses commits through the bulk path, which defers price linking and

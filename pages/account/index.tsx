@@ -37,10 +37,13 @@ export const getServerSideProps: GetServerSideProps = async (context) => {
   }
   if (session === undefined) return
   const userId = session.getUserId()
-  const user = await fetchUserWithSupertokens(userId)
+  const [user, organization, userProfile, userPublicKey] = await Promise.all([
+    fetchUserWithSupertokens(userId),
+    fetchOrganizationForUser(userId),
+    fetchUserProfileFromId(userId),
+    getUserPublicKeyHex(userId)
+  ])
   removeUnserializableFields(user.userProfile)
-  const organization = await fetchOrganizationForUser(userId)
-  const userProfile = await fetchUserProfileFromId(userId)
 
   let serializableOrg = null
   let members: UserProfile[] = []
@@ -58,7 +61,7 @@ export const getServerSideProps: GetServerSideProps = async (context) => {
       organization: serializableOrg,
       orgMembersProps: members,
       user,
-      userPublicKey: await getUserPublicKeyHex(userId),
+      userPublicKey,
       userProfile
     }
   }

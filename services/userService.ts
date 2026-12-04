@@ -23,9 +23,14 @@ export interface UserWithSupertokens {
   stUser?: SupertokensUser
 }
 
+// Runs in the getServerSideProps of most pages, so on every navigation: the
+// profile (database) and the supertokens user (a request to the supertokens
+// core) are fetched at the same time rather than one after the other.
 export async function fetchUserWithSupertokens (userId: string): Promise<UserWithSupertokens> {
-  const userProfile = await fetchUserProfileFromId(userId)
-  const stUser = await supertokensNode.getUser(userProfile.id)
+  const [userProfile, stUser] = await Promise.all([
+    fetchUserProfileFromId(userId),
+    supertokensNode.getUser(userId)
+  ])
   return {
     userProfile,
     stUser: stUser === undefined

@@ -1042,6 +1042,7 @@ describe('ChronikBlockchainClient advanced functionality', () => {
 
     // Mock syncAddresses method to throw an error, which will be caught by the try-catch
     const syncAddressesSpy = jest.spyOn(client, 'syncAddresses').mockRejectedValue(new Error('Sync failed'))
+    jest.spyOn(client, 'getBlockchainInfo').mockResolvedValue({ height: 1, hash: 'h' })
 
     // The method catches errors and logs them, so it should resolve (not reject)
     await client.syncMissedTransactions()
@@ -2195,6 +2196,7 @@ describe('changed addresses reported by the sync', () => {
         successfulAddressesWithCount: {},
         changedAddresses: undefined
       })
+      jest.spyOn(client, 'getBlockchainInfo').mockResolvedValue({ height: 1, hash: 'h' })
 
       await expect(client.syncMissedTransactions()).resolves.toBeUndefined()
     })

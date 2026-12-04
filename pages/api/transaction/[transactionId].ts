@@ -17,6 +17,12 @@ export default async (req: NextApiRequest, res: NextApiResponse): Promise<void> 
         case RESPONSE_MESSAGES.TRANSACTION_ID_NOT_PROVIDED_400.message:
           res.status(RESPONSE_MESSAGES.TRANSACTION_ID_NOT_PROVIDED_400.statusCode).json(RESPONSE_MESSAGES.TRANSACTION_ID_NOT_PROVIDED_400)
           break
+        case RESPONSE_MESSAGES.INVALID_NETWORK_SLUG_400.message:
+          res.status(RESPONSE_MESSAGES.INVALID_NETWORK_SLUG_400.statusCode).json(RESPONSE_MESSAGES.INVALID_NETWORK_SLUG_400)
+          break
+        case RESPONSE_MESSAGES.CHRONIK_UNAVAILABLE_503.message:
+          res.status(RESPONSE_MESSAGES.CHRONIK_UNAVAILABLE_503.statusCode).json(RESPONSE_MESSAGES.CHRONIK_UNAVAILABLE_503)
+          break
         default:
           res.status(500).json({ statusCode: 500, message: err.message })
       }

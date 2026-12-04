@@ -88,7 +88,7 @@ model Transaction {
 
   @@unique([hash, addressId], name: "Transaction_hash_addressId_unique_constraint")
   @@index([addressId, timestamp], map: "Transaction_addressId_timestamp_idx")
-  @@index([addressId, isPayment])
+  @@index([addressId, isPayment, timestamp])
   @@index([confirmed, orphaned, timestamp])
 }
 
