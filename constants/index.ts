@@ -6,6 +6,10 @@ export interface ResponseMessage {
 }
 export const TX_PAGE_SIZE_LIMIT = 2000
 export const ADDRESS_TX_PAGE_SIZE_LIMIT = 500
+// Above this many addresses, a page of txs in timestamp order is read with one
+// query over all of them instead of one index range per address (see
+// fetchTxIdPageByTimestamp).
+export const TX_PAGE_MERGE_MAX_ADDRESSES = 200
 export const RESPONSE_MESSAGES = {
   SUCCESSFULLY_SYNCED_200: { statusCode: 200, message: 'Successfully synced.' },
   STARTED_SYNC_200: { statusCode: 200, message: 'Sync started.' },

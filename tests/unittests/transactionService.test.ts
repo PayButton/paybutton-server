@@ -6,7 +6,7 @@ import { exampleAddresses } from '../utils'
 import { CacheSet } from 'redis/index'
 import { Prisma } from '@prisma/client'
 import * as addressService from 'services/addressService'
-import { RESPONSE_MESSAGES } from 'constants/index'
+import { RESPONSE_MESSAGES, TX_PAGE_MERGE_MAX_ADDRESSES } from 'constants/index'
 import moment from 'moment-timezone'
 import * as priceService from 'services/priceService'
 import * as paymentSummaryService from 'services/paymentSummaryService'
@@ -358,6 +358,8 @@ describe('Date and timezone filters for transactions', () => {
     prisma.address.findMany = prismaMock.address.findMany
   })
 
+  const rawQuery = (call: number): Prisma.Sql => prismaMock.$queryRaw.mock.calls[call][0] as unknown as Prisma.Sql
+
   const computeExpectedRange = (tz: string): { gte: number, lte: number } => {
     const start = new Date(startDate)
     const end = new Date(endDate)
@@ -419,8 +421,8 @@ describe('Date and timezone filters for transactions', () => {
   test.each(timezones)(
     'fetchAllPaymentsByUserIdWithPagination uses local day boundaries for %s',
     async ({ timezone }) => {
-      prismaMock.transaction.findMany.mockResolvedValue([])
-      prisma.transaction.findMany = prismaMock.transaction.findMany
+      prismaMock.$queryRaw.mockResolvedValue([])
+      prisma.$queryRaw = prismaMock.$queryRaw
 
       const expected = computeExpectedRange(timezone)
 
@@ -437,11 +439,10 @@ describe('Date and timezone filters for transactions', () => {
         endDate
       )
 
-      expect(prismaMock.transaction.findMany).toHaveBeenCalledTimes(1)
-      const callArgs = prismaMock.transaction.findMany.mock.calls[0][0] as any
-
-      expect(callArgs.where.timestamp).toEqual(expected)
-      expect(callArgs.where.OR).toBeUndefined()
+      expect(prismaMock.$queryRaw).toHaveBeenCalledTimes(1)
+      const query = rawQuery(0)
+      expect(query.sql).toContain('`timestamp` >= ? AND `timestamp` <= ?')
+      expect(query.values).toEqual(['addr-1', expected.gte, expected.lte, 10, 10, 0])
     }
   )
 
@@ -501,8 +502,8 @@ describe('Date and timezone filters for transactions', () => {
     const timezone = 'America/Sao_Paulo'
     const years = ['2024']
 
-    prismaMock.transaction.findMany.mockResolvedValue([])
-    prisma.transaction.findMany = prismaMock.transaction.findMany
+    prismaMock.$queryRaw.mockResolvedValue([])
+    prisma.$queryRaw = prismaMock.$queryRaw
 
     const expected = computeExpectedRange(timezone)
 
@@ -519,10 +520,8 @@ describe('Date and timezone filters for transactions', () => {
       endDate
     )
 
-    const callArgs = prismaMock.transaction.findMany.mock.calls[0][0] as any
-
-    expect(callArgs.where.timestamp).toEqual(expected)
-    expect(callArgs.where.OR).toBeUndefined()
+    const query = rawQuery(0)
+    expect(query.values).toEqual(['addr-1', expected.gte, expected.lte, 10, 10, 0])
   })
 
   it('date range takes precedence over year filters (count)', async () => {
@@ -554,8 +553,8 @@ describe('Date and timezone filters for transactions', () => {
   it('does not add timestamp or OR when no years and no date range are provided', async () => {
     const timezone = 'America/Sao_Paulo'
 
-    prismaMock.transaction.findMany.mockResolvedValue([])
-    prisma.transaction.findMany = prismaMock.transaction.findMany
+    prismaMock.$queryRaw.mockResolvedValue([])
+    prisma.$queryRaw = prismaMock.$queryRaw
 
     await transactionService.fetchAllPaymentsByUserIdWithPagination(
       'user-1',
@@ -570,21 +569,36 @@ describe('Date and timezone filters for transactions', () => {
       undefined
     )
 
-    const callArgs = prismaMock.transaction.findMany.mock.calls[0][0] as any
+    const query = rawQuery(0)
+    expect(query.sql).not.toContain('`timestamp` >=')
+    expect(query.values).toEqual(['addr-1', 10, 10, 0])
+  })
 
+  it('uses year filters for the sorts that are not by timestamp', async () => {
+    const timezone = 'America/Sao_Paulo'
+    prismaMock.transaction.findMany.mockResolvedValue([])
+    prisma.transaction.findMany = prismaMock.transaction.findMany
+
+    await transactionService.fetchAllPaymentsByUserIdWithPagination(
+      'user-1', 0, 10, timezone, 'amount', true, undefined, ['2024', '2025']
+    )
+
+    const callArgs = prismaMock.transaction.findMany.mock.calls[0][0] as any
+    expect(callArgs.where.OR).toEqual([computeYearFilter(2024, timezone), computeYearFilter(2025, timezone)])
     expect(callArgs.where.timestamp).toBeUndefined()
-    expect(callArgs.where.OR).toBeUndefined()
   })
 
   it('maps payment sort fields and ignores values that are not on the blacklist', async () => {
     prismaMock.transaction.findMany.mockResolvedValue([])
     prisma.transaction.findMany = prismaMock.transaction.findMany
+    prismaMock.$queryRaw.mockResolvedValue([])
+    prisma.$queryRaw = prismaMock.$queryRaw
 
     await transactionService.fetchAllPaymentsByUserIdWithPagination(
       'user-1', 0, 10, 'UTC', 'values', false
     )
     expect(prismaMock.transaction.findMany.mock.calls[0][0]).toEqual(expect.objectContaining({
-      orderBy: { amount: 'asc' }
+      orderBy: [{ amount: 'asc' }, { id: 'asc' }]
     }))
 
     prismaMock.transaction.findMany.mockClear()
@@ -592,24 +606,235 @@ describe('Date and timezone filters for transactions', () => {
       'user-1', 0, 10, 'UTC', 'networkId', true
     )
     expect(prismaMock.transaction.findMany.mock.calls[0][0]).toEqual(expect.objectContaining({
-      orderBy: { address: { networkId: 'desc' } }
+      orderBy: [{ address: { networkId: 'desc' } }, { id: 'desc' }]
     }))
 
+    // Anything else is the timestamp order, paged from the index.
     prismaMock.transaction.findMany.mockClear()
     await transactionService.fetchAllPaymentsByUserIdWithPagination(
       'user-1', 0, 10, 'UTC', '__proto__', true
     )
-    expect(prismaMock.transaction.findMany.mock.calls[0][0]).toEqual(expect.objectContaining({
-      orderBy: { timestamp: 'desc' }
-    }))
+    expect(prismaMock.transaction.findMany).not.toHaveBeenCalled()
+    expect(rawQuery(0).sql).toContain('ORDER BY p.`timestamp` DESC, p.`id` DESC')
 
-    prismaMock.transaction.findMany.mockClear()
     await transactionService.fetchAllPaymentsByUserIdWithPagination(
       'user-1', 0, 10, 'UTC', ['amount', 'hash'] as unknown as string, true
     )
-    expect(prismaMock.transaction.findMany.mock.calls[0][0]).toEqual(expect.objectContaining({
-      orderBy: { timestamp: 'desc' }
-    }))
+    expect(prismaMock.transaction.findMany).not.toHaveBeenCalled()
+    expect(rawQuery(1).sql).toContain('ORDER BY p.`timestamp` DESC, p.`id` DESC')
+  })
+})
+
+describe('paging payments from the index', () => {
+  const rawQuery = (call: number): Prisma.Sql => prismaMock.$queryRaw.mock.calls[call][0] as unknown as Prisma.Sql
+  const txWithId = (id: string, timestamp: number): any => ({
+    ...mockedTransactionList[0],
+    id,
+    timestamp,
+    invoices: [],
+    prices: [mockedUSDPriceOnTransaction, mockedCADPriceOnTransaction],
+    address: { ...mockedBCHAddress, paybuttons: [] }
+  })
+
+  beforeEach(() => {
+    prisma.$queryRaw = prismaMock.$queryRaw
+    prisma.transaction.findMany = prismaMock.transaction.findMany
+    prisma.address.findMany = prismaMock.address.findMany
+  })
+
+  describe('fetchTxIdPageByTimestamp', () => {
+    it('merges one index range per address, each read only as far as the page reaches', async () => {
+      prismaMock.$queryRaw.mockResolvedValue([{ id: 'b' }, { id: 'a' }])
+
+      const ids = await transactionService.fetchTxIdPageByTimestamp({
+        addressIds: ['addr-1', 'addr-2'],
+        paymentsOnly: true,
+        offset: 20,
+        limit: 10,
+        desc: true
+      })
+
+      expect(ids).toEqual(['b', 'a'])
+      const query = rawQuery(0)
+      expect(query.sql.match(/WHERE `addressId` = \?/g)).toHaveLength(2)
+      expect(query.sql).toContain('UNION ALL')
+      expect(query.sql.match(/`isPayment` = TRUE/g)).toHaveLength(2)
+      expect(query.sql).toContain('ORDER BY p.`timestamp` DESC, p.`id` DESC')
+      // each address: its 30 first txs; then the 10 after the first 20 of them all
+      expect(query.values).toEqual(['addr-1', 30, 'addr-2', 30, 10, 20])
+    })
+
+    it('reads all txs, ascending, with every timestamp range in each address', async () => {
+      prismaMock.$queryRaw.mockResolvedValue([])
+
+      await transactionService.fetchTxIdPageByTimestamp({
+        addressIds: ['addr-1'],
+        paymentsOnly: false,
+        timestampRanges: [{ gte: 1, lte: 2 }, { gte: 5, lte: 6 }],
+        offset: 0,
+        limit: 10,
+        desc: false
+      })
+
+      const query = rawQuery(0)
+      expect(query.sql).not.toContain('isPayment')
+      expect(query.sql).toContain('(`timestamp` >= ? AND `timestamp` <= ?) OR (`timestamp` >= ? AND `timestamp` <= ?)')
+      expect(query.sql).toContain('ORDER BY p.`timestamp` ASC, p.`id` ASC')
+      expect(query.values).toEqual(['addr-1', 1, 2, 5, 6, 10, 10, 0])
+    })
+
+    it('uses a single query over many addresses', async () => {
+      prismaMock.$queryRaw.mockResolvedValue([])
+      const addressIds = Array.from(
+        { length: TX_PAGE_MERGE_MAX_ADDRESSES + 1 },
+        (_, i) => `addr-${i}`
+      )
+
+      await transactionService.fetchTxIdPageByTimestamp({
+        addressIds, paymentsOnly: true, offset: 10, limit: 5, desc: true
+      })
+
+      const query = rawQuery(0)
+      expect(query.sql).not.toContain('UNION ALL')
+      expect(query.sql).toContain('`addressId` IN (')
+      expect(query.values).toEqual([...addressIds, 5, 10])
+    })
+
+    it('does not query when nothing can match', async () => {
+      expect(await transactionService.fetchTxIdPageByTimestamp({
+        addressIds: [], paymentsOnly: true, offset: 0, limit: 10, desc: true
+      })).toEqual([])
+      expect(await transactionService.fetchTxIdPageByTimestamp({
+        addressIds: ['addr-1'], paymentsOnly: true, timestampRanges: [], offset: 0, limit: 10, desc: true
+      })).toEqual([])
+      expect(prismaMock.$queryRaw).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('fetchAllPaymentsByUserIdWithPagination', () => {
+    it('returns the page in the order of the index, whatever order the txs are fetched in', async () => {
+      prismaMock.address.findMany.mockResolvedValue([{ id: 'addr-1' }, { id: 'addr-2' }] as any)
+      prismaMock.$queryRaw.mockResolvedValue([{ id: 'tx-3' }, { id: 'tx-1' }, { id: 'tx-2' }])
+      prismaMock.transaction.findMany.mockResolvedValue([txWithId('tx-1', 100), txWithId('tx-2', 50), txWithId('tx-3', 200)])
+
+      const payments = await transactionService.fetchAllPaymentsByUserIdWithPagination('user-1', 0, 3, 'UTC')
+
+      expect(payments.map(p => p.id)).toEqual(['tx-3', 'tx-1', 'tx-2'])
+      expect(prismaMock.transaction.findMany.mock.calls[0][0]).toEqual(expect.objectContaining({
+        where: { id: { in: ['tx-3', 'tx-1', 'tx-2'] } }
+      }))
+      expect((prismaMock.transaction.findMany.mock.calls[0][0] as any).include.inputs).toBeUndefined()
+    })
+
+    it('looks up the addresses of the selected buttons in one query', async () => {
+      prismaMock.address.findMany.mockResolvedValue([{ id: 'addr-2' }] as any)
+      prismaMock.$queryRaw.mockResolvedValue([])
+
+      const payments = await transactionService.fetchAllPaymentsByUserIdWithPagination(
+        'user-1', 0, 10, 'UTC', undefined, true, ['button-1', 'button-2']
+      )
+
+      expect(payments).toEqual([])
+      expect(prismaMock.address.findMany).toHaveBeenCalledTimes(1)
+      expect(prismaMock.address.findMany).toHaveBeenCalledWith({
+        where: {
+          userProfiles: { some: { userId: 'user-1' } },
+          paybuttons: { some: { paybuttonId: { in: ['button-1', 'button-2'] } } }
+        },
+        select: { id: true }
+      })
+      expect(rawQuery(0).values[0]).toBe('addr-2')
+      expect(prismaMock.transaction.findMany).not.toHaveBeenCalled()
+    })
+
+    it('orders by button name from (tx, button) pairs and fetches only the txs of the page', async () => {
+      prismaMock.address.findMany.mockResolvedValue([{ id: 'addr-1' }] as any)
+      prismaMock.$queryRaw.mockResolvedValue([
+        { id: 'tx-1', paybuttonId: 'button-b', paybuttonName: 'B', paybuttonProviderUserId: 'user-1' },
+        { id: 'tx-1', paybuttonId: 'button-a', paybuttonName: 'A', paybuttonProviderUserId: 'user-1' }
+      ])
+      prismaMock.transaction.findMany.mockResolvedValue([txWithId('tx-1', 100)])
+
+      const payments = await transactionService.fetchAllPaymentsByUserIdWithPagination(
+        'user-1', 2, 10, 'UTC', 'buttonDisplayDataList', true, undefined, ['2024']
+      )
+
+      expect(payments.map(p => [p.id, p.buttonDisplayDataList.map(b => b.name)])).toEqual([
+        ['tx-1', ['B']],
+        ['tx-1', ['A']]
+      ])
+      const query = rawQuery(0)
+      expect(query.sql).toContain('ORDER BY p.`name` DESC')
+      expect(query.sql).not.toContain('PricesOnTransactions')
+      // year filter, page size, offset
+      expect(query.values.slice(-4)).toEqual([
+        moment.tz({ year: 2024, month: 0, day: 1 }, 'UTC').unix(),
+        moment.tz({ year: 2024, month: 11, day: 31 }, 'UTC').endOf('day').unix(),
+        10,
+        20
+      ])
+      expect(prismaMock.transaction.findMany.mock.calls[0][0]).toEqual(expect.objectContaining({
+        where: { id: { in: ['tx-1'] } }
+      }))
+    })
+  })
+
+  describe('fetchDistinctPaymentYearsByUser', () => {
+    it('checks only the years between the first and the last payment', async () => {
+      prismaMock.address.findMany.mockResolvedValue([{ id: 'addr-1' }, { id: 'addr-2' }] as any)
+      prismaMock.$queryRaw.mockResolvedValue([
+        { first: Date.UTC(2021, 5, 1) / 1000, last: Date.UTC(2022, 0, 1) / 1000 },
+        { first: Date.UTC(2020, 11, 31, 23) / 1000, last: Date.UTC(2024, 2, 1) / 1000 }
+      ])
+      prisma.transaction.findFirst = prismaMock.transaction.findFirst
+      prismaMock.transaction.findFirst.mockImplementation((async (args: any) => {
+        // a payment in 2022 only
+        return args.where.timestamp.gte === Date.UTC(2022, 0, 1) / 1000 ? { id: 'tx' } : null
+      }) as any)
+
+      const years = await transactionService.fetchDistinctPaymentYearsByUser('user-1')
+
+      expect(years).toEqual([2020, 2022, 2024])
+      expect(rawQuery(0).sql).toContain('GROUP BY `addressId`')
+      expect(prismaMock.transaction.findFirst).toHaveBeenCalledTimes(3)
+    })
+
+    it('has no years without payments', async () => {
+      prismaMock.address.findMany.mockResolvedValue([{ id: 'addr-1' }] as any)
+      prismaMock.$queryRaw.mockResolvedValue([])
+      expect(await transactionService.fetchDistinctPaymentYearsByUser('user-1')).toEqual([])
+
+      prismaMock.address.findMany.mockResolvedValue([])
+      expect(await transactionService.fetchDistinctPaymentYearsByUser('user-1')).toEqual([])
+      expect(prismaMock.$queryRaw).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  describe('fetchTransactionsByPaybuttonIdWithPagination', () => {
+    it('pages a button\'s txs by timestamp from the index', async () => {
+      jest.spyOn(addressService, 'fetchAddressesByPaybuttonId').mockResolvedValue(['addr-1', 'addr-2'])
+      prismaMock.$queryRaw.mockResolvedValue([{ id: 'tx-2' }, { id: 'tx-1' }])
+      prismaMock.transaction.findMany.mockResolvedValue([txWithId('tx-1', 1), txWithId('tx-2', 2)])
+
+      const txs = await transactionService.fetchTransactionsByPaybuttonIdWithPagination('button-1', 1, 5, true)
+
+      expect(txs.map(tx => tx.id)).toEqual(['tx-2', 'tx-1'])
+      const query = rawQuery(0)
+      expect(query.sql).not.toContain('isPayment')
+      expect(query.values).toEqual(['addr-1', 10, 'addr-2', 10, 5, 5])
+    })
+
+    it('keeps other sorts as a single query', async () => {
+      jest.spyOn(addressService, 'fetchAddressesByPaybuttonId').mockResolvedValue(['addr-1'])
+      prismaMock.transaction.findMany.mockResolvedValue([])
+
+      await transactionService.fetchTransactionsByPaybuttonIdWithPagination('button-1', 0, 5, false, 'amount')
+
+      expect(prismaMock.$queryRaw).not.toHaveBeenCalled()
+      expect(prismaMock.transaction.findMany.mock.calls[0][0]).toEqual(expect.objectContaining({
+        orderBy: { amount: 'asc' }
+      }))
+    })
   })
 })
 
