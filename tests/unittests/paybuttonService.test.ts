@@ -3,6 +3,7 @@ import * as paybuttonService from 'services/paybuttonService'
 import { CacheSet } from 'redis/index'
 import { prismaMock } from 'prisma-local/mockedClient'
 import { mockedPaybutton, mockedPaybuttonList, mockedNetwork, mockedWalletsOnUserProfile, mockedXECAddress } from '../mockedObjects'
+import { RESPONSE_MESSAGES } from 'constants/index'
 
 describe('Fetch services', () => {
   it('Should fetch paybutton by id', async () => {
@@ -115,6 +116,8 @@ describe('Update services', () => {
 
     prismaMock.network.findUnique.mockResolvedValue(mockedNetwork)
     prisma.network.findUnique = prismaMock.network.findUnique
+    prismaMock.paybutton.findUnique.mockResolvedValue({ ...mockedPaybutton, providerUserId: 'mocked-uid' })
+    prisma.paybutton.findUnique = prismaMock.paybutton.findUnique
     const updatePaybuttonInput = {
       userId: 'mocked-uid',
       name: 'mocked-name',
@@ -125,5 +128,26 @@ describe('Update services', () => {
     const result = await paybuttonService.updatePaybutton(updatePaybuttonInput)
     expect(result.paybutton).toEqual(mockedPaybutton)
     expect(result.createdAddresses).toEqual([])
+  })
+
+  it('Should refuse to update a paybutton that belongs to another user', async () => {
+    prismaMock.paybutton.findUnique.mockResolvedValue({ ...mockedPaybutton, providerUserId: 'other-uid' })
+    prisma.paybutton.findUnique = prismaMock.paybutton.findUnique
+    prismaMock.paybutton.update.mockClear()
+    await expect(paybuttonService.updatePaybutton({
+      userId: 'mocked-uid',
+      name: 'hijacked',
+      paybuttonId: 'mocked-uuid'
+    })).rejects.toThrow(RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400.message)
+    expect(prismaMock.paybutton.update).not.toHaveBeenCalled()
+  })
+
+  it('Should fail to update a paybutton that does not exist', async () => {
+    prismaMock.paybutton.findUnique.mockResolvedValue(null)
+    prisma.paybutton.findUnique = prismaMock.paybutton.findUnique
+    await expect(paybuttonService.updatePaybutton({
+      userId: 'mocked-uid',
+      paybuttonId: 'nonexistent-uuid'
+    })).rejects.toThrow(RESPONSE_MESSAGES.NO_BUTTON_FOUND_404.message)
   })
 })
