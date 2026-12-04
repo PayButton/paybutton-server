@@ -10,6 +10,7 @@ import Image from 'next/image'
 import CopyIcon from '../../assets/copy-black.png'
 import Arrow from 'assets/right-arrow.png'
 import { formatAddressWithEllipsis } from 'utils/index'
+import SyncingIndicator from 'components/SyncingIndicator'
 
 export const paybuttonHasAddressOnNetwork = (paybutton: PaybuttonWithAddresses, networkId: number): boolean =>
   paybutton.addresses.some(addr => addr.address.networkId === networkId)
@@ -76,6 +77,7 @@ export default ({ paybutton, refreshPaybutton, listView }: IProps): JSX.Element 
               >
                 <Image src={CopyIcon} alt="copy" width={15} height={15} />
               </div>
+              {item.address.syncing && <div className={style.address_syncing}><SyncingIndicator /></div>}
             </div>
           ))}
         </div>

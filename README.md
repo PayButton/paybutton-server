@@ -101,6 +101,36 @@ The project includes several Make commands to manage Docker containers and devel
 - `make github-test-unit` - Run unit tests (GitHub CI only)
 - `make github-test-integration` - Run integration tests (GitHub CI only)
 
+### Health checks and monitoring
+
+`GET /api/health` (also `HEAD`) is a public, unauthenticated endpoint meant for uptime monitors such as StatusCake or UptimeRobot. It answers **200** when every check passes and **503** when any fails, so the monitor only needs to alert on the status code. The JSON body breaks the result down per dependency:
+
+- `database` and `redis`: each answers a trivial query (`SELECT 1` / `PING`).
+- `networks.<slug>.chronik`: the network's chronik indexer answers `blockchainInfo`.
+- `networks.<slug>.websocket`: the chronik WebSocket that delivers new txs is open.
+- `networks.<slug>.ingestion`: blocks keep arriving over that WebSocket. It fails when chronik's tip is more than one block ahead of the newest block the WebSocket delivered (`blocksBehind`), i.e. the server is up but has stopped receiving new txs.
+
+Networks listed in `networksUnderMaintenance` are skipped. Each check times out after 3 seconds, and results are cached for 10 seconds, so polling it often is cheap. Error details are reduced to `timeout` or `unavailable`; the full errors go to the server log.
+
+Example:
+
+```json
+{
+  "status": "ok",
+  "checkedAt": 1733200000000,
+  "checks": {
+    "database": { "ok": true, "latencyMs": 2 },
+    "redis": { "ok": true, "latencyMs": 1 },
+    "networks": {
+      "ecash": { "ok": true, "maintenance": false, "chronik": { "ok": true, "latencyMs": 85, "tipHeight": 870000 }, "websocket": { "ok": true }, "ingestion": { "ok": true, "blocksBehind": 0 } },
+      "bitcoincash": { "ok": true, "maintenance": false, "chronik": { "ok": true, "latencyMs": 120, "tipHeight": 900000 }, "websocket": { "ok": true }, "ingestion": { "ok": true, "blocksBehind": 0 } }
+    }
+  }
+}
+```
+
+The same information is shown to everyone, logged in or not, at `/status`.
+
 ### Optional configuration
 
 PayButton Server is configured with a `paybutton-config.json` file in the root of the repository. An example file with the default values can be find at [config/example-config.json](https://github.com/PayButton/paybutton-server/blob/master/config/example-config.json). The values it takes are:

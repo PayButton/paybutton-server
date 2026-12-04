@@ -1,0 +1,52 @@
+.badge,
+.notice {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--primary-text-color);
+}
+
+.badge {
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 20px;
+  border: 1px solid var(--accent-color);
+  white-space: nowrap;
+  word-break: normal;
+}
+
+.notice {
+  width: 100%;
+  font-size: 14px;
+  padding: 12px 16px;
+  margin-bottom: 15px;
+  border-radius: 10px;
+  border: 1px solid var(--accent-color);
+  background-color: var(--secondary-bg-color);
+}
+
+.spinner {
+  flex-shrink: 0;
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--secondary-text-color);
+  border-top-color: var(--accent-color);
+  border-radius: 50%;
+  animation: syncing-spin 1s linear infinite;
+}
+
+.notice .spinner {
+  width: 16px;
+  height: 16px;
+}
+
+@keyframes syncing-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation-duration: 3s;
+  }
+}
