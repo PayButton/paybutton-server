@@ -319,6 +319,18 @@ describe('PATCH /api/paybutton/', () => {
     const responseData = res._getJSONData()
     expect(responseData.message).toBe(RESPONSE_MESSAGES.PAYBUTTON_NAME_ALREADY_EXISTS_400.message)
   })
+  it('Should not update a paybutton that belongs to another user', async () => {
+    if (baseRequestOptions.query != null) baseRequestOptions.query.id = createdPaybuttons[3].id
+    baseRequestOptions.body = {
+      name: 'hijacked',
+      addresses: undefined
+    }
+    const res = await testEndpoint(baseRequestOptions, paybuttonIdEndpoint, 'test-u-id')
+    const responseData = res._getJSONData()
+    expect(res.statusCode).toBe(400)
+    expect(responseData.message).toBe(RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400.message)
+  })
+
   it('Should fail for non non-existent button', async () => {
     if (baseRequestOptions.query != null) baseRequestOptions.query.id = 'nonexistent-uuid'
     baseRequestOptions.body = {
@@ -358,14 +370,11 @@ describe('GET /api/paybuttons/', () => {
   })
 
   const baseRequestOptions: RequestOptions = {
-    method: 'GET' as RequestMethod,
-    query: {
-      userId: userA
-    }
+    method: 'GET' as RequestMethod
   }
 
   it('Get 3 paybuttons for userA', async () => {
-    const res = await testEndpoint(baseRequestOptions, paybuttonsEndpoint)
+    const res = await testEndpoint(baseRequestOptions, paybuttonsEndpoint, userA)
     expect(res.statusCode).toBe(200)
     const responseData = res._getJSONData()
     expect(responseData[0].providerUserId).toBe(userA)
@@ -373,10 +382,7 @@ describe('GET /api/paybuttons/', () => {
   })
 
   it('Get 1 paybuttons for userB', async () => {
-    baseRequestOptions.query = {
-      userId: userB
-    }
-    const res = await testEndpoint(baseRequestOptions, paybuttonsEndpoint)
+    const res = await testEndpoint(baseRequestOptions, paybuttonsEndpoint, userB)
     expect(res.statusCode).toBe(200)
     const responseData = res._getJSONData()
     expect(responseData[0].providerUserId).toBe(userB)
@@ -401,33 +407,25 @@ describe('GET /api/paybuttons/', () => {
   })
 
   it('Get no paybuttons for unknown user', async () => {
-    baseRequestOptions.query = {
-      userId: 'unknown-user'
-    }
-    const res = await testEndpoint(baseRequestOptions, paybuttonsEndpoint)
+    const res = await testEndpoint(baseRequestOptions, paybuttonsEndpoint, 'unknown-user')
     expect(res.statusCode).toBe(200)
     const responseData = res._getJSONData()
     expect(responseData.length).toBe(0)
   })
 
   it('Fail without userId', async () => {
-    baseRequestOptions.query = {
-      userId: ''
-    }
-    const res = await testEndpoint(baseRequestOptions, paybuttonsEndpoint)
+    const res = await testEndpoint(baseRequestOptions, paybuttonsEndpoint, '')
     expect(res.statusCode).toBe(400)
     const responseData = res._getJSONData()
     expect(responseData.message).toBe(RESPONSE_MESSAGES.USER_ID_NOT_PROVIDED_400.message)
   })
 
-  it('Fail with multiple userIds', async () => {
-    baseRequestOptions.query = {
-      userId: ['test-u-id', 'test-other-u-id']
-    }
-    const res = await testEndpoint(baseRequestOptions, paybuttonsEndpoint)
-    expect(res.statusCode).toBe(400)
+  it('Ignores a userId in the query string and uses the session user', async () => {
+    const res = await testEndpoint({ ...baseRequestOptions, query: { userId: userB } }, paybuttonsEndpoint, userA)
+    expect(res.statusCode).toBe(200)
     const responseData = res._getJSONData()
-    expect(responseData.message).toBe(RESPONSE_MESSAGES.MULTIPLE_USER_IDS_PROVIDED_400.message)
+    expect(responseData.length).toBe(3)
+    expect(responseData.every((p: any) => p.providerUserId === userA)).toBe(true)
   })
 })
 
@@ -444,24 +442,18 @@ describe('GET /api/addresses/', () => {
   })
 
   const baseRequestOptions: RequestOptions = {
-    method: 'GET' as RequestMethod,
-    query: {
-      userId: userA
-    }
+    method: 'GET' as RequestMethod
   }
 
   it('Get 6 addresses for userA', async () => {
-    const res = await testEndpoint(baseRequestOptions, addressesEndpoint)
+    const res = await testEndpoint(baseRequestOptions, addressesEndpoint, userA)
     expect(res.statusCode).toBe(200)
     const responseData = res._getJSONData()
     expect(responseData.length).toBe(6)
   })
 
   it('Get 2 addresses for userB', async () => {
-    baseRequestOptions.query = {
-      userId: userB
-    }
-    const res = await testEndpoint(baseRequestOptions, addressesEndpoint)
+    const res = await testEndpoint(baseRequestOptions, addressesEndpoint, userB)
     expect(res.statusCode).toBe(200)
     const responseData = res._getJSONData()
     expect(responseData.length).toBe(2)
@@ -488,33 +480,24 @@ describe('GET /api/addresses/', () => {
   })
 
   it('Get no addresses for unknown user', async () => {
-    baseRequestOptions.query = {
-      userId: 'unknown-user'
-    }
-    const res = await testEndpoint(baseRequestOptions, addressesEndpoint)
+    const res = await testEndpoint(baseRequestOptions, addressesEndpoint, 'unknown-user')
     expect(res.statusCode).toBe(200)
     const responseData = res._getJSONData()
     expect(responseData.length).toBe(0)
   })
 
   it('Fail without userId', async () => {
-    baseRequestOptions.query = {
-      userId: ''
-    }
-    const res = await testEndpoint(baseRequestOptions, addressesEndpoint)
+    const res = await testEndpoint(baseRequestOptions, addressesEndpoint, '')
     expect(res.statusCode).toBe(400)
     const responseData = res._getJSONData()
     expect(responseData.message).toBe(RESPONSE_MESSAGES.USER_ID_NOT_PROVIDED_400.message)
   })
 
-  it('Fail with multiple userIds', async () => {
-    baseRequestOptions.query = {
-      userId: ['test-u-id', 'test-other-u-id']
-    }
-    const res = await testEndpoint(baseRequestOptions, addressesEndpoint)
-    expect(res.statusCode).toBe(400)
+  it('Ignores a userId in the query string and uses the session user', async () => {
+    const res = await testEndpoint({ ...baseRequestOptions, query: { userId: userB } }, addressesEndpoint, userA)
+    expect(res.statusCode).toBe(200)
     const responseData = res._getJSONData()
-    expect(responseData.message).toBe(RESPONSE_MESSAGES.MULTIPLE_USER_IDS_PROVIDED_400.message)
+    expect(responseData.length).toBe(6)
   })
 })
 
@@ -664,14 +647,11 @@ describe('GET /api/wallets/', () => {
     }
   })
   const baseRequestOptions: RequestOptions = {
-    method: 'GET' as RequestMethod,
-    query: {
-      userId: userA
-    }
+    method: 'GET' as RequestMethod
   }
 
   it('Get 3 wallets for userA', async () => {
-    const res = await testEndpoint(baseRequestOptions, walletsEndpoint)
+    const res = await testEndpoint(baseRequestOptions, walletsEndpoint, userA)
     expect(res.statusCode).toBe(200)
     const responseData = res._getJSONData()
     expect(responseData[0].wallet.providerUserId).toBe(userA)
@@ -679,10 +659,7 @@ describe('GET /api/wallets/', () => {
   })
 
   it('Get 1 wallets for userB', async () => {
-    baseRequestOptions.query = {
-      userId: userB
-    }
-    const res = await testEndpoint(baseRequestOptions, walletsEndpoint)
+    const res = await testEndpoint(baseRequestOptions, walletsEndpoint, userB)
     expect(res.statusCode).toBe(200)
     const responseData = res._getJSONData()
     expect(responseData[0].wallet.providerUserId).toBe(userB)
@@ -717,33 +694,24 @@ describe('GET /api/wallets/', () => {
   })
 
   it('Get no wallets for unknown user', async () => {
-    baseRequestOptions.query = {
-      userId: 'unknown-user'
-    }
-    const res = await testEndpoint(baseRequestOptions, walletsEndpoint)
+    const res = await testEndpoint(baseRequestOptions, walletsEndpoint, 'unknown-user')
     expect(res.statusCode).toBe(200)
     const responseData = res._getJSONData()
     expect(responseData.length).toBe(0)
   })
 
   it('Fail without userId', async () => {
-    baseRequestOptions.query = {
-      userId: ''
-    }
-    const res = await testEndpoint(baseRequestOptions, walletsEndpoint)
+    const res = await testEndpoint(baseRequestOptions, walletsEndpoint, '')
     expect(res.statusCode).toBe(400)
     const responseData = res._getJSONData()
     expect(responseData.message).toBe(RESPONSE_MESSAGES.USER_ID_NOT_PROVIDED_400.message)
   })
 
-  it('Fail with multiple userIds', async () => {
-    baseRequestOptions.query = {
-      userId: ['test-u-id', 'test-other-u-id']
-    }
-    const res = await testEndpoint(baseRequestOptions, walletsEndpoint)
-    expect(res.statusCode).toBe(400)
+  it('Ignores a userId in the query string and uses the session user', async () => {
+    const res = await testEndpoint({ ...baseRequestOptions, query: { userId: userB } }, walletsEndpoint, userA)
+    expect(res.statusCode).toBe(200)
     const responseData = res._getJSONData()
-    expect(responseData.message).toBe(RESPONSE_MESSAGES.MULTIPLE_USER_IDS_PROVIDED_400.message)
+    expect(responseData.length).toBe(3)
   })
 })
 

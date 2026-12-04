@@ -5,7 +5,7 @@ import { useForm } from 'react-hook-form'
 import axios from 'axios'
 import type { PaybuttonTrigger, UserProfile } from '@prisma/client' // type-only import
 import TriggerLogs from './TriggerLogs'
-import { getUserRemainingTriggerCreditsLimit, getUserTriggerCreditsLimit } from 'services/userService'
+import { getUserTriggerCreditsUsage } from 'services/userService'
 import { TriggerLogActionType } from 'services/triggerService'
 
 interface IProps {
@@ -19,14 +19,15 @@ export function renderCreditsInfo (
   user: UserProfile,
   actionType: TriggerLogActionType
 ): JSX.Element {
-  const limit = getUserTriggerCreditsLimit(user, actionType)
-  const remaining = getUserRemainingTriggerCreditsLimit(user, actionType)
-  const used = Math.max(0, limit - remaining)
+  const { limit, remaining, sentToday } = getUserTriggerCreditsUsage(user, actionType)
   const label = actionType === 'SendEmail' ? 'emails' : 'requests'
 
   return (
     <span>
-      Sent today: {used}/{limit} {label}. <b>{remaining} remaining.</b>
+      {limit === undefined
+        ? <>Sent today: {sentToday} {label}. <b>Unlimited.</b></>
+        : <>Sent today: {sentToday}/{limit} {label}. <b>{remaining} remaining.</b></>}
+      {' '}Resets daily at 00:00 UTC.
     </span>
   )
 }

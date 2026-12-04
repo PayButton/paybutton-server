@@ -41,6 +41,10 @@ class RedisMocked {
     return []
   }
 
+  async ping (): Promise<string> {
+    return 'PONG'
+  }
+
   async incr (key: string): Promise<number> {
     return 1
   }

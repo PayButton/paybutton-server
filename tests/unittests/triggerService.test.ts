@@ -21,7 +21,7 @@ import {
 
 import { parseTriggerPostData } from 'utils/validators'
 import { fetchPaybuttonById as fetchPaybuttonByIdMock, fetchPaybuttonWithTriggers as fetchPaybuttonWithTriggersMock } from 'services/paybuttonService'
-import { fetchPricesForNetworkAndTimestamp } from 'services/priceService'
+import { fetchNearestPricesForNetworkAndTimestamp, fetchPricesForNetworkAndTimestamp } from 'services/priceService'
 
 jest.mock('axios', () => ({
   __esModule: true,
@@ -32,6 +32,12 @@ jest.mock('config', () => ({
   __esModule: true,
   default: {
     triggerPOSTTimeout: 3000,
+    proSettings: {
+      standardDailyEmailLimit: 5,
+      proDailyEmailLimit: 100,
+      standardDailyPostLimit: 5,
+      proDailyPostLimit: 100
+    },
     networkBlockchainURLs: { ecash: ['https://xec.paybutton.org'], bitcoincash: ['https://bch.paybutton.org'] },
     wsBaseURL: 'localhost:5000'
   }
@@ -75,6 +81,7 @@ jest.mock('constants/mail', () => ({
 
 jest.mock('utils/index', () => ({
   __esModule: true,
+  sortByAmountDesc: jest.requireActual('utils/index').sortByAmountDesc,
   runAsyncInBatches: jest.fn(async (_name: string, runners: Array<() => Promise<void>>, _concurrency: number) => {
     for (const r of runners) { await r() }
   })
@@ -82,7 +89,8 @@ jest.mock('utils/index', () => ({
 
 jest.mock('services/priceService', () => ({
   ...jest.requireActual('services/priceService'),
-  fetchPricesForNetworkAndTimestamp: jest.fn()
+  fetchPricesForNetworkAndTimestamp: jest.fn(),
+  fetchNearestPricesForNetworkAndTimestamp: jest.fn()
 }))
 
 // Keep original parseTriggerPostData behavior by default
@@ -107,9 +115,11 @@ const makeUser = (over: Partial<UserProfile> = {}): UserProfile => ({
   preferredCurrencyId: over.preferredCurrencyId ?? 1,
   preferredTimezone: over.preferredTimezone ?? '',
   proUntil: over.proUntil ?? null,
+  csvRowCollapsing: over.csvRowCollapsing ?? true,
   organizationId: over.organizationId ?? null,
   emailCredits: over.emailCredits ?? 5,
-  postCredits: over.postCredits ?? 5
+  postCredits: over.postCredits ?? 5,
+  triggerCreditsResetAt: over.triggerCreditsResetAt ?? null
 })
 
 const primaryAddr = 'ecash:qprimary'
@@ -130,6 +140,7 @@ beforeEach((): void => {
   prisma.paybutton.findUniqueOrThrow = prismaMock.paybutton.findUniqueOrThrow
   prisma.userProfile.findMany = prismaMock.userProfile.findMany
   prisma.userProfile.update = prismaMock.userProfile.update
+  prisma.userProfile.updateMany = prismaMock.userProfile.updateMany
   prisma.userProfile.findUniqueOrThrow = prismaMock.userProfile.findUniqueOrThrow
   prisma.$transaction = prismaMock.$transaction
 
@@ -403,6 +414,26 @@ describe('executeAddressTriggers end-to-end (soft-deleted triggers ignored)', ()
     expect(updatesByUser.userB).toMatchObject({ postCredits: { decrement: 1 } })
   })
 
+  it('passes inputAddresses to the post data sorted by amount DESC', async () => {
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([tPostB] as any)
+    const inputs = [
+      { address: 'ecash:qsmall', amount: new Prisma.Decimal(1) },
+      { address: 'ecash:qbig', amount: new Prisma.Decimal(500) },
+      { address: 'ecash:qmid', amount: new Prisma.Decimal('10.5') },
+      { address: 'ecash:qmid2', amount: new Prisma.Decimal('10.5') }
+    ]
+    const broadcast = { address: primaryAddr, txs: [{ ...txItem, inputAddresses: inputs }] }
+    mockedParse.mockClear()
+    await executeAddressTriggers(broadcast as any, 1)
+
+    expect(mockedParse).toHaveBeenCalled()
+    const params = mockedParse.mock.calls[0][0].postDataParameters
+    expect(params.inputAddresses?.map((i: { address: string }) => i.address))
+      .toEqual(['ecash:qbig', 'ecash:qmid', 'ecash:qmid2', 'ecash:qsmall'])
+    // the transaction itself is left untouched
+    expect(inputs[0].address).toBe('ecash:qsmall')
+  })
+
   it('out-of-credits appends error logs for overflow tasks', async () => {
     const userAZero = makeUser({ id: 'userA', emailCredits: 0, postCredits: 0 })
     ;(tPostA as any).paybutton.user = userAZero
@@ -517,6 +548,34 @@ describe('executeTriggersBatch mechanics', () => {
     expect(dataAny.emailCredits.decrement).toBe(1)
   })
 
+  it('refills stale daily credits before running and uses the current balances', async () => {
+    // the user loaded with the trigger has 0 credits, but the refreshed balance has 2
+    const staleUser = makeUser({ id: 'u', emailCredits: 0, postCredits: 0 })
+    const trig = { ...trigPost, paybutton: { ...trigPost.paybutton, user: staleUser } }
+    prismaMock.userProfile.updateMany.mockResolvedValue({ count: 1 })
+    prismaMock.userProfile.findMany.mockResolvedValue([{ ...staleUser, postCredits: 2 }])
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([trig, trig] as any)
+
+    await executeTriggersBatch([{ address: primaryAddr, txs: [mkTx('h1')] }] as any, 1)
+
+    expect(prismaMock.userProfile.updateMany).toHaveBeenCalledTimes(2)
+    for (const call of prismaMock.userProfile.updateMany.mock.calls) {
+      expect(JSON.stringify(call[0].where)).toContain('"in":["u"]')
+    }
+    expect(mockedAxios.post).toHaveBeenCalledTimes(2)
+    const upd = prismaMock.userProfile.update.mock.calls[0][0] as any
+    expect(upd.data.postCredits.decrement).toBe(2)
+  })
+
+  it('still runs triggers with the loaded credits if refreshing them fails', async () => {
+    prismaMock.userProfile.updateMany.mockRejectedValueOnce(new Error('db down'))
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([trigPost] as any)
+
+    await executeTriggersBatch([{ address: primaryAddr, txs: [mkTx('h1')] }] as any, 1)
+
+    expect(mockedAxios.post).toHaveBeenCalledTimes(1)
+  })
+
   it('credit decrement tx failure does not break logs', async () => {
     prismaMock.userProfile.findMany.mockResolvedValue([user])
     prismaMock.$transaction.mockImplementationOnce(() => { throw new Error('tx failure') })
@@ -605,6 +664,7 @@ describe('executeTriggersBatch mechanics', () => {
 // ------------------------------
 describe('executeTriggersBatch with txs missing linked prices', () => {
   const mockedFetchPrices = fetchPricesForNetworkAndTimestamp as jest.MockedFunction<typeof fetchPricesForNetworkAndTimestamp>
+  const mockedFetchNearestPrices = fetchNearestPricesForNetworkAndTimestamp as jest.MockedFunction<typeof fetchNearestPricesForNetworkAndTimestamp>
   const user = makeUser({ id: 'u', emailCredits: 5, postCredits: 5, preferredCurrencyId: 1 })
   const mkTrigger = (id: string, postData: string): any => ({
     id,
@@ -676,8 +736,38 @@ describe('executeTriggersBatch with txs missing linked prices', () => {
     expect(allLogs().filter(l => l.isError === false)).toHaveLength(2)
   })
 
-  it('when the price is unavailable, logs an error for <value> triggers and still runs the others', async () => {
+  it('when the day price is missing, uses the nearest day price to fill <value>', async () => {
     mockedFetchPrices.mockRejectedValue(new Error('No Price found'))
+    mockedFetchNearestPrices.mockResolvedValue({
+      usd: { value: new Prisma.Decimal('0.25'), timestamp: 1699920000 },
+      cad: { value: new Prisma.Decimal('0.3'), timestamp: 1699920000 }
+    } as any)
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([trigWithValue] as any)
+
+    await executeTriggersBatch([{ address: primaryAddr, txs: [unpricedTx('h1', 1700000000)] }] as any, 1)
+
+    expect(mockedFetchNearestPrices).toHaveBeenCalledTimes(1)
+    expect(mockedFetchNearestPrices.mock.calls[0].slice(0, 3)).toEqual([1, 1699920000, 3])
+    expect(mockedAxios.post).toHaveBeenCalledTimes(1)
+    expect(mockedAxios.post.mock.calls[0][1]).toEqual({ value: '0.5' }) // 2 * 0.25 USD
+    expect(allLogs().every(l => l.isError === false)).toBe(true)
+  })
+
+  it('does not look up the nearest price when the day price exists', async () => {
+    mockedFetchPrices.mockResolvedValue({
+      usd: { value: new Prisma.Decimal('0.5') },
+      cad: { value: new Prisma.Decimal('0.6') }
+    } as any)
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([trigWithValue] as any)
+
+    await executeTriggersBatch([{ address: primaryAddr, txs: [unpricedTx('h1')] }] as any, 1)
+
+    expect(mockedFetchNearestPrices).not.toHaveBeenCalled()
+  })
+
+  it('when no price is available, logs an error for <value> triggers and still runs the others', async () => {
+    mockedFetchPrices.mockRejectedValue(new Error('No Price found'))
+    mockedFetchNearestPrices.mockRejectedValue(new Error('No nearby price'))
     prismaMock.paybuttonTrigger.findMany.mockResolvedValue([trigWithValue, trigNoValue, trigMail] as any)
 
     await executeTriggersBatch([{ address: primaryAddr, txs: [unpricedTx('h1')] }] as any, 1)

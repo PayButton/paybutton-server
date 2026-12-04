@@ -208,6 +208,19 @@ describe('parsePaybuttonPATCHRequest', () => {
       `bitcoincash:${exampleAddresses.bitcoincash}`
     ])
   })
+  it('walletId is passed on when sent', () => {
+    const res = v.parsePaybuttonPATCHRequest({ ...data, addresses: undefined, walletId: 'mocked-wallet-uuid' }, 'mocked-paybuton-uuid')
+    expect(res.walletId).toBe('mocked-wallet-uuid')
+  })
+  it('walletId is left out when empty or missing', () => {
+    expect(v.parsePaybuttonPATCHRequest({ ...data, addresses: undefined, walletId: '' }, 'mocked-paybuton-uuid').walletId).toBeUndefined()
+    expect(v.parsePaybuttonPATCHRequest({ ...data, addresses: undefined }, 'mocked-paybuton-uuid').walletId).toBeUndefined()
+  })
+  it('Non-string walletId throws error', () => {
+    expect(() => {
+      v.parsePaybuttonPATCHRequest({ ...data, addresses: undefined, walletId: 123 as any }, 'mocked-paybuton-uuid')
+    }).toThrow(RESPONSE_MESSAGES.INVALID_INPUT_400.message)
+  })
 })
 
 describe('parsePaybuttonTriggerPOSTRequest non email', () => {

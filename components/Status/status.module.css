@@ -1,0 +1,31 @@
+.status_ctn {
+  max-width: 720px;
+  margin: 40px auto;
+  padding: 0 16px;
+}
+
+.summary {
+  font-size: 20px;
+  margin: 0 0 24px;
+}
+
+.status_table {
+  width: 100%;
+}
+
+.meta {
+  font-size: 14px;
+  color: var(--secondary-text-color);
+}
+
+.ok {
+  color: #2e9e5b;
+}
+
+.down {
+  color: #d9534f;
+}
+
+.maintenance {
+  color: #e0a800;
+}

@@ -32,8 +32,17 @@ body[data-theme='dark'] .show_filters_button img {
     filter: brightness(0) invert(1);
 }
 
-.show_filters_button:hover {
+.show_filters_button:hover,
+.show_filters_button.active {
     background-color: var(--accent-color);
+    border-color: var(--accent-color);
+    color: var(--on-accent-color);
+}
+
+/* The icon is dark; keep it dark on the accent background in dark mode too */
+body[data-theme='dark'] .show_filters_button:hover img,
+body[data-theme='dark'] .show_filters_button.active img {
+    filter: none;
 }
 
 .filters_ctn {
@@ -64,6 +73,7 @@ body[data-theme='dark'] .show_filters_button img {
 .active {
     background-color: var(--accent-color);
     border-color: var(--accent-color);
+    color: var(--on-accent-color);
 }
 
 .showfilters_ctn {
@@ -325,5 +335,23 @@ body[data-theme='dark'] .view_invoice img {
 .view_invoice_ctn:hover .view_invoice {
     filter: invert(60%) sepia(14%) saturate(5479%) hue-rotate(195deg)
         brightness(100%) contrast(102%);
+}
+
+/* These are icon-only buttons: keep them transparent on hover, otherwise the
+   global button hover paints them accent blue and the blue-tinted icon on top
+   becomes unreadable. */
+.create_invoice_ctn .create_invoice:hover,
+.edit_invoice_ctn .edit_invoice:hover,
+.view_invoice_ctn .view_invoice:hover {
+    background-color: transparent !important;
+    border-color: transparent !important;
+}
+
+/* In dark mode the icons are inverted to white; drop that on hover so the
+   tint above turns them accent blue, as in light mode. */
+body[data-theme='dark'] .create_invoice_ctn:hover .create_invoice img,
+body[data-theme='dark'] .edit_invoice_ctn:hover .edit_invoice img,
+body[data-theme='dark'] .view_invoice_ctn:hover .view_invoice img {
+    filter: none;
 }
   

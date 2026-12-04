@@ -354,6 +354,48 @@ describe('outputScriptToAddress tests', () => {
 // Mock environment variables for ChronikBlockchainClient tests
 const originalEnv = process.env
 
+describe('getSortedInputAddresses', () => {
+  const script = (hash160: string): string => '76a914' + hash160 + '88ac'
+  const hashA = 'c5d2460186f7233c927e7db2dcc703c0e500b653'
+  const hashB = '1111111111111111111111111111111111111111'
+  const hashC = '2222222222222222222222222222222222222222'
+
+  it('aggregates per address and sorts by amount DESC', () => {
+    const client = new ChronikBlockchainClient('ecash') as any
+    const tx = {
+      inputs: [
+        { outputScript: script(hashA), sats: 1000n },
+        { outputScript: script(hashB), sats: 50000000n },
+        { outputScript: script(hashC), sats: 30000n },
+        { outputScript: script(hashA), sats: 40000n },
+        { outputScript: undefined, sats: 99999999n }
+      ]
+    }
+    const result = client.getSortedInputAddresses(tx)
+    const addrA = outputScriptToAddress('ecash', script(hashA))
+    const addrB = outputScriptToAddress('ecash', script(hashB))
+    const addrC = outputScriptToAddress('ecash', script(hashC))
+    expect(result.map((r: any) => r.address)).toEqual([addrB, addrA, addrC])
+    expect(result.map((r: any) => r.amount.toString())).toEqual(['500000', '410', '300'])
+    expect(result.map((r: any) => r.index)).toEqual([0, 1, 2])
+  })
+
+  it('keeps input order for equal amounts', () => {
+    const client = new ChronikBlockchainClient('ecash') as any
+    const tx = {
+      inputs: [
+        { outputScript: script(hashC), sats: 100n },
+        { outputScript: script(hashA), sats: 100n }
+      ]
+    }
+    const result = client.getSortedInputAddresses(tx)
+    expect(result.map((r: any) => r.address)).toEqual([
+      outputScriptToAddress('ecash', script(hashC)),
+      outputScriptToAddress('ecash', script(hashA))
+    ])
+  })
+})
+
 describe('ChronikBlockchainClient tests', () => {
   beforeEach(() => {
     jest.clearAllMocks()
@@ -2142,5 +2184,59 @@ describe('stale syncing flags', () => {
       expect(setSyncingBatch).toHaveBeenCalledTimes(2)
       expect(setSyncingBatch).toHaveBeenLastCalledWith(['ecash:addr-1', 'ecash:addr-2'], false)
     })
+  })
+})
+
+describe('ChronikBlockchainClient health', () => {
+  let client: any
+
+  beforeEach(async () => {
+    process.env.WS_AUTH_KEY = 'test-auth-key'
+    client = new ChronikBlockchainClient('ecash')
+    await client.waitForLatencyTest()
+    client.chronik = { blockchainInfo: jest.fn().mockResolvedValue({ tipHeight: 100, tipHash: 'h' }) }
+    client.chronikWSEndpoint = { ws: { readyState: 1 }, subs: { scripts: [] } }
+    jest.spyOn(console, 'log').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  it('reports the tip and the WS state', async () => {
+    const health = await client.getHealth(1000)
+    expect(health).toEqual({ tipHeight: 100, wsConnected: true, wsBlockHeight: 100 })
+  })
+
+  it('takes the tip as the WS baseline on the first check after connecting, then follows block messages', async () => {
+    await client.getHealth(1000)
+    client.chronik.blockchainInfo.mockResolvedValue({ tipHeight: 102, tipHash: 'h' })
+    expect((await client.getHealth(1000)).wsBlockHeight).toBe(100)
+
+    await client.processWsMessage({ type: 'Block', msgType: 'BLK_CONNECTED', blockHash: 'bh', blockHeight: 102 })
+    expect((await client.getHealth(1000)).wsBlockHeight).toBe(102)
+  })
+
+  it('reports the WS as disconnected and sets no baseline when the socket is not open', async () => {
+    client.chronikWSEndpoint = { ws: { readyState: 3 }, subs: { scripts: [] } }
+    expect(await client.getHealth(1000)).toEqual({ tipHeight: 100, wsConnected: false, wsBlockHeight: null })
+  })
+
+  it('forgets the WS block height when the WS (re)connects', async () => {
+    await client.getHealth(1000)
+    const endpoint = { waitForOpen: jest.fn().mockResolvedValue(undefined) }
+    client.wsHasConnected = false
+    await client.connectWsWithRetry(endpoint, client.wsGeneration)
+    expect(client.wsBlockHeight).toBeUndefined()
+  })
+
+  it('times out instead of hanging when chronik never answers', async () => {
+    client.chronik.blockchainInfo.mockReturnValue(new Promise(() => {}))
+    await expect(client.getHealth(20)).rejects.toThrow('timed out')
+  })
+
+  it('throws while the chronik client is not initialized yet', async () => {
+    client.chronik = undefined
+    await expect(client.getHealth(1000)).rejects.toThrow('not initialized')
   })
 })
