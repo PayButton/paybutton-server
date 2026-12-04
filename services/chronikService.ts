@@ -32,6 +32,7 @@ import { getAddressPrefix, satoshisToUnit, sortByAmountDesc } from 'utils/index'
 import { fetchAddressesArray, fetchAllAddressesForNetworkId, getEarliestUnconfirmedTxTimestampForAddress, getLatestConfirmedTxTimestampForAddress, setSyncing, setSyncingBatch, updateLastSynced } from './addressService'
 import * as ws from 'ws'
 import { BroadcastTxData } from 'ws-service/types'
+import { withTimeout } from 'utils/timeout'
 import config from 'config'
 import { SyncProgressTracker } from 'redis/syncProgress'
 import io, { Socket } from 'socket.io-client'
@@ -130,6 +131,16 @@ interface FetchedTxsBatch {
   addressesSynced: string[]
 }
 
+// WebSocket.readyState value for an open connection.
+const WS_READY_STATE_OPEN = 1
+
+export interface ChronikHealth {
+  tipHeight: number
+  wsConnected: boolean
+  // Newest block height seen over the chronik WebSocket, null if not known yet.
+  wsBlockHeight: number | null
+}
+
 export class ChronikBlockchainClient {
   chronik!: ChronikClient
   networkId!: number
@@ -153,6 +164,10 @@ export class ChronikBlockchainClient {
   private wsBackfillRun: Promise<void> | undefined
   private wsBackfillPending = false
   private confirmedTxsBeingProcessed = 0
+  // Height of the newest block announced over the current WS connection, or the
+  // chronik tip when the first health check after it connected ran. Comparing it
+  // with chronik's tip shows whether block (and so tx) messages still arrive.
+  private wsBlockHeight: number | undefined
 
   constructor (networkSlug: string) {
     this.latencyTestFinished = false
@@ -223,6 +238,8 @@ export class ChronikBlockchainClient {
           void this.backfillAfterReconnect()
         }
         this.wsHasConnected = true
+        // Blocks announced while it was down never arrive, so start counting afresh.
+        this.wsBlockHeight = undefined
         return
       } catch (err: any) {
         const delay = Math.min(baseDelay * Math.pow(2, Math.min(attempt - 1, 16)), CHRONIK_WS_MAX_DELAY_MS)
@@ -281,6 +298,27 @@ export class ChronikBlockchainClient {
 
   public getUrls (): string[] {
     return this.chronik.proxyInterface().getEndpointArray().map(e => e.url)
+  }
+
+  public isWsConnected (): boolean {
+    return this.chronikWSEndpoint?.ws?.readyState === WS_READY_STATE_OPEN
+  }
+
+  // One chronik round trip, without retries, so it stays cheap and bounded.
+  public async getHealth (timeoutMs: number): Promise<ChronikHealth> {
+    if (this.chronik === undefined) {
+      throw new Error('chronik client not initialized yet')
+    }
+    const info = await withTimeout(this.chronik.blockchainInfo(), timeoutMs, `${this.networkSlug} blockchainInfo`)
+    const wsConnected = this.isWsConnected()
+    if (wsConnected && this.wsBlockHeight === undefined) {
+      this.wsBlockHeight = info.tipHeight
+    }
+    return {
+      tipHeight: info.tipHeight,
+      wsConnected,
+      wsBlockHeight: this.wsBlockHeight ?? null
+    }
   }
 
   public setInitialized (): void {
@@ -1054,6 +1092,7 @@ export class ChronikBlockchainClient {
       }
     } else if (msg.type === 'Block') {
       console.log(`${this.CHRONIK_MSG_PREFIX}: [${msg.msgType}] Height: ${msg.blockHeight} Hash: ${msg.blockHash}`)
+      this.wsBlockHeight = Math.max(this.wsBlockHeight ?? 0, msg.blockHeight)
       if (msg.msgType === 'BLK_FINALIZED') {
         console.log(`${this.CHRONIK_MSG_PREFIX}: [${msg.msgType}] Syncing ${this.confirmedTxsHashesFromLastBlock.length} txs on the block...`)
         while (this.initializing) {
@@ -1673,6 +1712,14 @@ class MultiBlockchainClient {
 
     console.log(`Finished instantiating ${networkSlug} client.`)
     return newClient
+  }
+
+  public async getChronikHealth (networkSlug: string, timeoutMs: number): Promise<ChronikHealth> {
+    const client = this.clients[networkSlug as MainNetworkSlugsType]
+    if (client === undefined) {
+      throw new Error(RESPONSE_MESSAGES.INVALID_NETWORK_SLUG_400.message)
+    }
+    return await client.getHealth(timeoutMs)
   }
 
   public getAllSubscribedAddresses (): SubbedAddressesLog {
