@@ -19,6 +19,8 @@ import moment from 'moment-timezone'
 import Button from 'components/Button'
 import Loading from 'components/Loading'
 
+const SYNCING_POLL_INTERVAL_MS = 10000
+
 export const getServerSideProps: GetServerSideProps = async (context) => {
   supertokensNode.init(SuperTokensConfig.backendConfig())
   let session
@@ -65,14 +67,6 @@ export default function PayButton (props: PaybuttonProps): React.ReactElement {
   const router = useRouter()
   const [loading, setLoading] = useState(false)
 
-  const updateIsSyncing = (addressStringList: string[]): void => {
-    const newIsSyncing = { ...isSyncing }
-    addressStringList.forEach((addressString) => {
-      newIsSyncing[addressString] = true
-    })
-    setIsSyncing(newIsSyncing)
-  }
-
   const fetchPaybutton = async (): Promise<PaybuttonWithAddresses> => {
     const paybuttonId = String(props.paybuttonId)
     const res = await fetch(`/api/paybutton/${encodeURIComponent(paybuttonId)}`, {
@@ -82,9 +76,9 @@ export default function PayButton (props: PaybuttonProps): React.ReactElement {
     if (res.status === 200) {
       resData = resData as PaybuttonWithAddresses
       setPaybutton(resData)
-      const newIsSyncing = { ...isSyncing }
+      const newIsSyncing: KeyValueT<boolean> = {}
       resData.addresses.forEach(addr => {
-        newIsSyncing[addr.address.address] = addr.address.syncing != null
+        newIsSyncing[addr.address.address] = addr.address.syncing
       })
       setIsSyncing(newIsSyncing)
       return resData
@@ -106,7 +100,6 @@ export default function PayButton (props: PaybuttonProps): React.ReactElement {
 
     socket.on(SOCKET_MESSAGES.INCOMING_TXS, (broadcastedData: BroadcastTxData) => {
       setTableRefreshCount(tableRefreshCountCurrent => tableRefreshCountCurrent + 1)
-      updateIsSyncing([broadcastedData.address])
     })
   }
 
@@ -122,6 +115,17 @@ export default function PayButton (props: PaybuttonProps): React.ReactElement {
   useEffect(() => {
     void getDataAndSetUpSocket()
   }, [])
+
+  // While any address is still syncing, poll the button so the syncing
+  // indicator goes away (and the table reloads) once the sync is done.
+  const anyAddressSyncing = Object.values(isSyncing).some(v => v)
+  useEffect(() => {
+    if (!anyAddressSyncing) return
+    const interval = setInterval(() => {
+      fetchPaybutton().catch(err => console.error('Failed to refresh syncing status:', err))
+    }, SYNCING_POLL_INTERVAL_MS)
+    return () => clearInterval(interval)
+  }, [anyAddressSyncing])
 
   const downloadCSV = async (paybutton: { id: string, name: string }, currency: string): Promise<void> => {
     try {

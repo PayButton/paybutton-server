@@ -299,6 +299,17 @@ interface UpdatePaybuttonReturn {
 }
 
 export async function updatePaybutton (params: UpdatePaybuttonInput): Promise<UpdatePaybuttonReturn> {
+  const existingPaybutton = await prisma.paybutton.findUnique({
+    where: { id: params.paybuttonId },
+    select: { providerUserId: true }
+  })
+  if (existingPaybutton === null) {
+    throw new Error(RESPONSE_MESSAGES.NO_BUTTON_FOUND_404.message)
+  }
+  if (existingPaybutton.providerUserId !== params.userId) {
+    throw new Error(RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400.message)
+  }
+
   const updateData: Prisma.PaybuttonUpdateInput = {}
   // Keep name, url and description if none was sent
   if (params.name !== undefined && params.name !== '') {
