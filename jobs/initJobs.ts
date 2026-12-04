@@ -1,8 +1,8 @@
-import { CLIENT_PAYMENT_EXPIRATION_TIME, CURRENT_PRICE_REPEAT_DELAY, PAYMENT_SUMMARY_REBUILD_REPEAT_DELAY, PRICE_LINKING_REPEAT_DELAY, UNCONFIRMED_TX_CHECK_INTERVAL } from 'constants/index'
+import { CLIENT_PAYMENT_EXPIRATION_TIME, CURRENT_PRICE_REPEAT_DELAY, PAYMENT_SUMMARY_REBUILD_REPEAT_DELAY, PRICE_LINKING_REPEAT_DELAY, TRIGGER_POST_RETRY_QUEUE_NAME, UNCONFIRMED_TX_CHECK_INTERVAL } from 'constants/index'
 import { Queue } from 'bullmq'
 import { redisBullMQ } from 'redis/clientInstance'
 import EventEmitter from 'events'
-import { syncCurrentPricesWorker, syncBlockchainAndPricesWorker, cleanupClientPaymentsWorker, linkUnpricedTransactionsWorker, rebuildPaymentSummariesWorker, verifyUnconfirmedTransactionsWorker } from './workers'
+import { syncCurrentPricesWorker, syncBlockchainAndPricesWorker, cleanupClientPaymentsWorker, linkUnpricedTransactionsWorker, rebuildPaymentSummariesWorker, triggerPostRetriesWorker, verifyUnconfirmedTransactionsWorker } from './workers'
 
 EventEmitter.defaultMaxListeners = 20
 
@@ -21,6 +21,9 @@ const main = async (): Promise<void> => {
   await priceLinkingQueue.obliterate({ force: true })
   await paymentSummariesQueue.obliterate({ force: true })
   await unconfirmedTxQueue.obliterate({ force: true })
+
+  // Not obliterated: pending retries of failed payment triggers must survive restarts.
+  await triggerPostRetriesWorker(TRIGGER_POST_RETRY_QUEUE_NAME)
 
   // Start blockchain sync first; current prices job starts only after it completes
   await blockchainQueue.add('syncBlockchainAndPrices',

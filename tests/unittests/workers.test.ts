@@ -29,6 +29,7 @@ jest.mock('../../services/transactionService', () => ({
   fetchUnconfirmedTransactionsToRecheck: jest.fn()
 }))
 jest.mock('../../services/priceService', () => ({}))
+jest.mock('../../services/triggerService', () => ({ retryTriggerPost: jest.fn() }))
 
 describe('invalidateCachesAfterBlockchainSync', () => {
   beforeEach(() => {
