@@ -13,7 +13,7 @@ import config from 'config'
 import io from 'socket.io-client'
 import PaybuttonTrigger from 'components/Trigger/PaybuttonTrigger'
 import { UserProfile } from '@prisma/client'
-import { fetchUserProfileFromId } from 'services/userService'
+import { fetchUserProfileWithRefreshedTriggerCredits } from 'services/userService'
 import { removeUnserializableFields } from 'utils'
 import moment from 'moment-timezone'
 import Button from 'components/Button'
@@ -36,7 +36,7 @@ export const getServerSideProps: GetServerSideProps = async (context) => {
     }
   }
 
-  const userProfile = await fetchUserProfileFromId(session.getUserId())
+  const userProfile = await fetchUserProfileWithRefreshedTriggerCredits(session.getUserId())
 
   removeUnserializableFields(userProfile)
 

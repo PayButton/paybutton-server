@@ -1,6 +1,6 @@
 import { UserProfile } from '@prisma/client'
 import supertokensNode from 'supertokens-node'
-import { RESPONSE_MESSAGES } from 'constants/index'
+import { MAX_TRIGGER_CREDITS, RESPONSE_MESSAGES } from 'constants/index'
 import prisma from 'prisma-local/clientInstance'
 import crypto from 'crypto'
 import config from 'config/index'
@@ -217,4 +217,86 @@ export function getUserRemainingTriggerCreditsLimit (
   actionType: TriggerLogActionType
 ): number {
   return actionType === 'SendEmail' ? user.emailCredits : user.postCredits
+}
+
+// Credits for a day, as stored: an unlimited ("Inf") limit can't be stored as is.
+function toStoredCredits (limit: number): number {
+  return Math.min(limit, MAX_TRIGGER_CREDITS)
+}
+
+// Start (00:00 UTC) of the day trigger credits are currently being counted for.
+export function getTriggerCreditsDayStart (now: Date = new Date()): Date {
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()))
+}
+
+export interface UserTriggerCredits {
+  id: string
+  emailCredits: number
+  postCredits: number
+}
+
+/**
+ * Email and post trigger credits are a daily allowance: refill the credits of
+ * the given users that haven't been refilled yet today (UTC) to their daily
+ * limit, then return the current credits of all of them.
+ * Refilling is conditional on the last refill date, so concurrent callers
+ * can't refill twice in the same day.
+ */
+export async function refreshUsersTriggerCredits (userIds: string[], now: Date = new Date()): Promise<UserTriggerCredits[]> {
+  const ids = [...new Set(userIds)]
+  if (ids.length === 0) return []
+  const { proSettings } = config
+  const notRefilledToday = {
+    id: { in: ids },
+    OR: [
+      { triggerCreditsResetAt: null },
+      { triggerCreditsResetAt: { lt: getTriggerCreditsDayStart(now) } }
+    ]
+  }
+  await prisma.userProfile.updateMany({
+    where: { AND: [notRefilledToday, { proUntil: { gt: now } }] },
+    data: {
+      emailCredits: toStoredCredits(proSettings.proDailyEmailLimit),
+      postCredits: toStoredCredits(proSettings.proDailyPostLimit),
+      triggerCreditsResetAt: now
+    }
+  })
+  await prisma.userProfile.updateMany({
+    where: { AND: [notRefilledToday, { OR: [{ proUntil: null }, { proUntil: { lte: now } }] }] },
+    data: {
+      emailCredits: toStoredCredits(proSettings.standardDailyEmailLimit),
+      postCredits: toStoredCredits(proSettings.standardDailyPostLimit),
+      triggerCreditsResetAt: now
+    }
+  })
+  return await prisma.userProfile.findMany({
+    where: { id: { in: ids } },
+    select: { id: true, emailCredits: true, postCredits: true }
+  })
+}
+
+export async function fetchUserProfileWithRefreshedTriggerCredits (id: string): Promise<UserProfile> {
+  await refreshUsersTriggerCredits([id])
+  return await fetchUserProfileFromId(id)
+}
+
+export interface TriggerCreditsUsage {
+  // undefined when the daily limit is unlimited
+  limit?: number
+  remaining: number
+  sentToday: number
+}
+
+export function getUserTriggerCreditsUsage (
+  user: UserProfile,
+  actionType: TriggerLogActionType
+): TriggerCreditsUsage {
+  const limit = getUserTriggerCreditsLimit(user, actionType)
+  const remaining = getUserRemainingTriggerCreditsLimit(user, actionType)
+  const dailyCredits = toStoredCredits(limit)
+  return {
+    limit: Number.isFinite(limit) ? limit : undefined,
+    remaining,
+    sentToday: Math.max(0, dailyCredits - remaining)
+  }
 }

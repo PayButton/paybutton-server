@@ -1,6 +1,6 @@
 import { PaybuttonTrigger, Prisma } from '@prisma/client'
 import axios from 'axios'
-import { RESPONSE_MESSAGES, NETWORK_TICKERS_FROM_ID, SUPPORTED_QUOTES_FROM_ID, TRIGGER_LOG_BATCH_SIZE, TRIGGER_POST_CONCURRENCY, TRIGGER_EMAIL_CONCURRENCY, N_OF_QUOTES, TRIGGER_POST_MAX_ATTEMPTS, TRIGGER_POST_RETRY_SCHEDULE_MS } from 'constants/index'
+import { RESPONSE_MESSAGES, NETWORK_TICKERS_FROM_ID, SUPPORTED_QUOTES_FROM_ID, TRIGGER_LOG_BATCH_SIZE, TRIGGER_POST_CONCURRENCY, TRIGGER_EMAIL_CONCURRENCY, N_OF_QUOTES, TRIGGER_PRICE_FALLBACK_MAX_DAYS, TRIGGER_POST_MAX_ATTEMPTS, TRIGGER_POST_RETRY_SCHEDULE_MS } from 'constants/index'
 import prisma from 'prisma-local/clientInstance'
 import { EMPTY_OP_RETURN, OpReturnData, parseTriggerPostData } from 'utils/validators'
 import { BroadcastTxData, SimplifiedTransaction } from 'ws-service/types'
@@ -8,8 +8,9 @@ import { fetchPaybuttonById, fetchPaybuttonWithTriggers } from './paybuttonServi
 import config from 'config'
 import { MAIL_FROM, MAIL_HTML_REPLACER, MAIL_SUBJECT, getMailerTransporter } from 'constants/mail'
 import { getTransactionValue } from './transactionService'
-import { AllPrices, QuoteValues, fetchPricesForNetworkAndTimestamp, flattenTimestamp } from './priceService'
+import { AllPrices, QuoteValues, fetchNearestPricesForNetworkAndTimestamp, fetchPricesForNetworkAndTimestamp, flattenTimestamp } from './priceService'
 import { runAsyncInBatches, sortByAmountDesc } from 'utils/index'
+import { UserTriggerCredits, refreshUsersTriggerCredits } from './userService'
 import { TriggerPostRetryJobData, enqueueTriggerPostRetry } from 'jobs/triggerPostRetryQueue'
 import { randomBytes } from 'crypto'
 
@@ -335,8 +336,33 @@ async function fetchTriggersGroupedByAddress (addresses: string[]): Promise<Map<
 
 const VALUE_POST_VARIABLE = '<value>'
 
+// That day's prices, or, if they are missing (e.g. a tx right after midnight,
+// before the new day's price is available), those of the nearest day with
+// prices. The fallback is only used to fill <value>; the tx itself is linked to
+// its own day's prices later on, when they are available.
+async function fetchDayPricesForTrigger (networkId: number, day: number): Promise<AllPrices> {
+  try {
+    return await fetchPricesForNetworkAndTimestamp(networkId, day, prisma, true)
+  } catch (err: any) {
+    const prices = await fetchNearestPricesForNetworkAndTimestamp(networkId, day, TRIGGER_PRICE_FALLBACK_MAX_DAYS, prisma)
+      .catch((fallbackErr: any) => {
+        console.error(
+          `[TRIGGER]: no prices for network ${networkId} on ${new Date(day * 1000).toISOString().slice(0, 10)} ` +
+          `nor within ${TRIGGER_PRICE_FALLBACK_MAX_DAYS} days of it: ${fallbackErr?.message as string}`
+        )
+        throw err
+      })
+    console.warn(
+      `[TRIGGER]: no prices for network ${networkId} on ${new Date(day * 1000).toISOString().slice(0, 10)} ` +
+      `(${err?.message as string}), using those of ${new Date(prices.usd.timestamp * 1000).toISOString().slice(0, 10)} instead`
+    )
+    return prices
+  }
+}
+
 // Txs persisted by the bulk sync path have no prices linked yet (that happens
-// after the sync finishes), so fall back to looking up that day's prices.
+// after the sync finishes), and txs from a day without prices have none at all,
+// so fall back to looking up that day's prices (or the nearest ones).
 async function resolveTransactionValues (
   tx: SimplifiedTransaction,
   networkId: number,
@@ -348,7 +374,7 @@ async function resolveTransactionValues (
   const day = flattenTimestamp(tx.timestamp)
   let dayPrices = pricesByDay.get(day)
   if (dayPrices === undefined) {
-    dayPrices = fetchPricesForNetworkAndTimestamp(networkId, day, prisma, true)
+    dayPrices = fetchDayPricesForTrigger(networkId, day)
     pricesByDay.set(day, dayPrices)
   }
   const { usd, cad } = await dayPrices
@@ -676,6 +702,18 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
   const logs: Prisma.TriggerLogCreateManyInput[] = []
   const postRetries: TriggerPostRetryJobData[] = []
 
+  // Credits are a daily allowance: refill them if this is the first use of the
+  // day, and read the current balances (not the ones loaded with the triggers).
+  const triggerUserIds = [...new Set(
+    [...triggersByAddress.values()].flat().map(t => t.paybutton.user.id)
+  )]
+  const currentCredits = new Map<string, UserTriggerCredits>()
+  try {
+    for (const c of await refreshUsersTriggerCredits(triggerUserIds)) currentCredits.set(c.id, c)
+  } catch (err: any) {
+    console.error(`[TRIGGER ${currency}]: could not refresh trigger credits, using the loaded ones: ${err?.message as string}`)
+  }
+
   // Build queues
   console.log(`[TRIGGER ${currency}]: preparing triggers for ${txItems.length} txs belonging to ${uniqueAddresses.length} addresses`)
 
@@ -700,7 +738,7 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
     for (const trigger of triggers) {
       const user = trigger.paybutton.user
       if (trigger.isEmailTrigger) {
-        userEmailCredits[user.id] ??= user.emailCredits
+        userEmailCredits[user.id] ??= currentCredits.get(user.id)?.emailCredits ?? user.emailCredits
         ;(emailTaskQueueByUser[user.id] ??= []).push({
           run: makeEmailTask(trigger, tx, currency, logs),
           triggerId: trigger.id,
@@ -726,7 +764,7 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
           }
           valueStr = values[SUPPORTED_QUOTES_FROM_ID[user.preferredCurrencyId]].toString()
         }
-        userPostCredits[user.id] ??= user.postCredits
+        userPostCredits[user.id] ??= currentCredits.get(user.id)?.postCredits ?? user.postCredits
         ;(postTaskQueueByUser[user.id] ??= []).push({
           run: makePostTask(trigger, tx, currency, valueStr, logs, address, postRetries),
           triggerId: trigger.id,
@@ -798,7 +836,7 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
     }
   }
 
-  // count accepted triggers for decrements (charge only accepted)
+  // charge every attempted trigger, accepted or not
   const postsAttemptedByUser = Object.fromEntries(postResults.map(r => [r.userId, r.attempted]))
   const emailsAttemptedByUser = Object.fromEntries(emailResults.map(r => [r.userId, r.attempted]))
 
