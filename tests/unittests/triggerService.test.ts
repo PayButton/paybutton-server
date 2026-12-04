@@ -21,7 +21,7 @@ import {
 
 import { parseTriggerPostData } from 'utils/validators'
 import { fetchPaybuttonById as fetchPaybuttonByIdMock, fetchPaybuttonWithTriggers as fetchPaybuttonWithTriggersMock } from 'services/paybuttonService'
-import { fetchPricesForNetworkAndTimestamp } from 'services/priceService'
+import { fetchNearestPricesForNetworkAndTimestamp, fetchPricesForNetworkAndTimestamp } from 'services/priceService'
 
 jest.mock('axios', () => ({
   __esModule: true,
@@ -89,7 +89,8 @@ jest.mock('utils/index', () => ({
 
 jest.mock('services/priceService', () => ({
   ...jest.requireActual('services/priceService'),
-  fetchPricesForNetworkAndTimestamp: jest.fn()
+  fetchPricesForNetworkAndTimestamp: jest.fn(),
+  fetchNearestPricesForNetworkAndTimestamp: jest.fn()
 }))
 
 // Keep original parseTriggerPostData behavior by default
@@ -663,6 +664,7 @@ describe('executeTriggersBatch mechanics', () => {
 // ------------------------------
 describe('executeTriggersBatch with txs missing linked prices', () => {
   const mockedFetchPrices = fetchPricesForNetworkAndTimestamp as jest.MockedFunction<typeof fetchPricesForNetworkAndTimestamp>
+  const mockedFetchNearestPrices = fetchNearestPricesForNetworkAndTimestamp as jest.MockedFunction<typeof fetchNearestPricesForNetworkAndTimestamp>
   const user = makeUser({ id: 'u', emailCredits: 5, postCredits: 5, preferredCurrencyId: 1 })
   const mkTrigger = (id: string, postData: string): any => ({
     id,
@@ -734,8 +736,38 @@ describe('executeTriggersBatch with txs missing linked prices', () => {
     expect(allLogs().filter(l => l.isError === false)).toHaveLength(2)
   })
 
-  it('when the price is unavailable, logs an error for <value> triggers and still runs the others', async () => {
+  it('when the day price is missing, uses the nearest day price to fill <value>', async () => {
     mockedFetchPrices.mockRejectedValue(new Error('No Price found'))
+    mockedFetchNearestPrices.mockResolvedValue({
+      usd: { value: new Prisma.Decimal('0.25'), timestamp: 1699920000 },
+      cad: { value: new Prisma.Decimal('0.3'), timestamp: 1699920000 }
+    } as any)
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([trigWithValue] as any)
+
+    await executeTriggersBatch([{ address: primaryAddr, txs: [unpricedTx('h1', 1700000000)] }] as any, 1)
+
+    expect(mockedFetchNearestPrices).toHaveBeenCalledTimes(1)
+    expect(mockedFetchNearestPrices.mock.calls[0].slice(0, 3)).toEqual([1, 1699920000, 3])
+    expect(mockedAxios.post).toHaveBeenCalledTimes(1)
+    expect(mockedAxios.post.mock.calls[0][1]).toEqual({ value: '0.5' }) // 2 * 0.25 USD
+    expect(allLogs().every(l => l.isError === false)).toBe(true)
+  })
+
+  it('does not look up the nearest price when the day price exists', async () => {
+    mockedFetchPrices.mockResolvedValue({
+      usd: { value: new Prisma.Decimal('0.5') },
+      cad: { value: new Prisma.Decimal('0.6') }
+    } as any)
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([trigWithValue] as any)
+
+    await executeTriggersBatch([{ address: primaryAddr, txs: [unpricedTx('h1')] }] as any, 1)
+
+    expect(mockedFetchNearestPrices).not.toHaveBeenCalled()
+  })
+
+  it('when no price is available, logs an error for <value> triggers and still runs the others', async () => {
+    mockedFetchPrices.mockRejectedValue(new Error('No Price found'))
+    mockedFetchNearestPrices.mockRejectedValue(new Error('No nearby price'))
     prismaMock.paybuttonTrigger.findMany.mockResolvedValue([trigWithValue, trigNoValue, trigMail] as any)
 
     await executeTriggersBatch([{ address: primaryAddr, txs: [unpricedTx('h1')] }] as any, 1)

@@ -173,6 +173,10 @@ export const PRICE_API_MAX_RETRIES = 1
 // When backfilling missing price days, up to this many days are fetched one by one;
 // more than this uses a single bulk request instead.
 export const PRICE_BACKFILL_PER_DAY_FETCH_LIMIT = 5
+// When a payment trigger needs the value of a tx whose day has no price (e.g.
+// right after midnight, before that day's price is available), the price of the
+// nearest day with one is used instead, if it is at most this many days away.
+export const TRIGGER_PRICE_FALLBACK_MAX_DAYS = 3
 
 export const SYNC_TXS_JOBS_MAX_RETRIES = 3
 export const SYNC_TXS_JOBS_RETRY_DELAY = 2000
