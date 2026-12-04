@@ -9,7 +9,7 @@ import config from 'config'
 import { MAIL_FROM, MAIL_HTML_REPLACER, MAIL_SUBJECT, getMailerTransporter } from 'constants/mail'
 import { getTransactionValue } from './transactionService'
 import { AllPrices, QuoteValues, fetchNearestPricesForNetworkAndTimestamp, fetchPricesForNetworkAndTimestamp, flattenTimestamp } from './priceService'
-import { runAsyncInBatches } from 'utils/index'
+import { runAsyncInBatches, sortByAmountDesc } from 'utils/index'
 
 // Include Paybutton.owner user inline so we don't refetch per trigger
 const triggerWithPaybuttonAndUserInclude = {
@@ -398,7 +398,9 @@ function buildPostParams (
     opReturn: (tx.paymentId !== '' || tx.message !== '')
       ? { paymentId: tx.paymentId, message: tx.message, rawMessage: tx.rawMessage }
       : EMPTY_OP_RETURN,
-    inputAddresses: tx.inputAddresses,
+    // Largest contributor first. Inputs stored before they were sorted on
+    // insert come back from the DB in input order, so sort them here too.
+    inputAddresses: sortByAmountDesc(tx.inputAddresses ?? []),
     outputAddresses: tx.outputAddresses,
     value: valueStr
   }
