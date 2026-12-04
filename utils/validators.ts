@@ -176,6 +176,7 @@ export interface PaybuttonPATCHParameters {
   name?: string
   addresses?: string
   userId?: string
+  walletId?: string
   url?: string
   description?: string
 }
@@ -385,6 +386,11 @@ export const parsePaybuttonPATCHRequest = function (params: PaybuttonPATCHParame
 
   if (params.addresses !== '' && params.addresses !== undefined) {
     ret.prefixedAddressList = parseAddressTextBlock(params.addresses)
+  }
+  if (params.walletId !== '' && params.walletId !== undefined) {
+    // Comes straight from the request body
+    if (typeof params.walletId !== 'string') throw new Error(RESPONSE_MESSAGES.INVALID_INPUT_400.message)
+    ret.walletId = params.walletId
   }
   return ret
 }

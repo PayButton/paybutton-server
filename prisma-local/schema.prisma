@@ -201,6 +201,7 @@ model UserProfile {
 
   emailCredits Int  @default(5)
   postCredits Int  @default(5)
+  triggerCreditsResetAt DateTime?
   }
 
 model PaybuttonTrigger {

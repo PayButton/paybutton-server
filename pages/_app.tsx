@@ -23,6 +23,12 @@ const AUTHORIZED_UNLOGGED_URLS = [
   '/app'
 ]
 
+// Open to everyone, logged in or not.
+const PUBLIC_URLS = [
+  '/',
+  '/status'
+]
+
 function App ({ Component, pageProps }: AppProps): React.ReactElement | null {
   const [chart, setChart] = useState(true)
   const [user, setUser] = useState()
@@ -54,7 +60,7 @@ function App ({ Component, pageProps }: AppProps): React.ReactElement | null {
             }
           }
         }
-      } else if (!AUTHORIZED_UNLOGGED_URLS.includes(window.location.pathname) && window.location.pathname !== '/') {
+      } else if (!AUTHORIZED_UNLOGGED_URLS.includes(window.location.pathname) && !PUBLIC_URLS.includes(window.location.pathname)) {
         window.location.href = '/signin'
       }
     })()

@@ -173,6 +173,10 @@ export const PRICE_API_MAX_RETRIES = 1
 // When backfilling missing price days, up to this many days are fetched one by one;
 // more than this uses a single bulk request instead.
 export const PRICE_BACKFILL_PER_DAY_FETCH_LIMIT = 5
+// When a payment trigger needs the value of a tx whose day has no price (e.g.
+// right after midnight, before that day's price is available), the price of the
+// nearest day with one is used instead, if it is at most this many days away.
+export const TRIGGER_PRICE_FALLBACK_MAX_DAYS = 3
 
 export const SYNC_TXS_JOBS_MAX_RETRIES = 3
 export const SYNC_TXS_JOBS_RETRY_DELAY = 2000
@@ -351,6 +355,11 @@ export const TRIGGER_POST_CONCURRENCY = 100
 export const TRIGGER_EMAIL_CONCURRENCY = 100
 
 export const TRIGGER_LOG_BATCH_SIZE = 200
+
+// Email and post trigger credits are a daily allowance, refilled to the user's
+// daily limit on the first use of each UTC day. An unlimited ("Inf") limit is
+// stored as this value, the largest the credits columns can hold.
+export const MAX_TRIGGER_CREDITS = 2_147_483_647
 
 export const PRICES_CONNECTION_BATCH_SIZE = 1_000
 // interactive $transaction timeout in ms (for batched delete + createMany of prices)
