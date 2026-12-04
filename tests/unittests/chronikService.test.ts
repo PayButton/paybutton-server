@@ -6,12 +6,13 @@ import {
   toHash160,
   outputScriptToAddress,
   ChronikBlockchainClient,
+  isChronikTxNotFoundError,
   multiBlockchainClient
 } from '../../services/chronikService'
 import { Address, Prisma } from '@prisma/client'
 import { fetchAddressesArray, setSyncingBatch } from '../../services/addressService'
 import { CHRONIK_SYNCING_WAIT_TIMEOUT_MS } from '../../constants/index'
-import { fetchUnconfirmedTransactions, deleteTransactions, upsertTransaction, connectTransactionsToPricesForAddresses, connectTransactionsListToPrices, createManyTransactionsForSync, invalidateCachesForAddresses } from '../../services/transactionService'
+import { fetchUnconfirmedTransactions, deleteTransactions, markTransactionsOrphaned, upsertTransaction, connectTransactionsToPricesForAddresses, connectTransactionsListToPrices, createManyTransactionsForSync, invalidateCachesForAddresses } from '../../services/transactionService'
 import prisma from '../../prisma-local/clientInstance'
 import { executeAddressTriggers } from '../../services/triggerService'
 import { CacheSet } from '../../redis/index'
@@ -73,6 +74,7 @@ jest.mock('../../services/transactionService', () => ({
   filterRowsNeedingCreateMany: jest.fn(async (rows: unknown[]) => rows),
   deleteTransactions: jest.fn(),
   fetchUnconfirmedTransactions: jest.fn(),
+  markTransactionsOrphaned: jest.fn(),
   upsertTransaction: jest.fn(),
   getSimplifiedTransactions: jest.fn(),
   getSimplifiedTrasaction: jest.fn(),
@@ -1663,6 +1665,150 @@ describe('WS onMessage matrix (no re-mocks)', () => {
     await client.processWsMessage({ type: 'Error', msg: { code: 42, reason: 'nope' } } as any)
     expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('[CHRONIK — ecash]: [Error]'))
     logSpy.mockRestore()
+  })
+
+  it('handles TX_CONFIRMED for a tx chronik no longer knows → marks it orphaned', async () => {
+    jest.spyOn(console, 'log').mockImplementation(() => {})
+    jest.spyOn(client, 'fetchTxWithRetry').mockRejectedValue(
+      new Error('Failed getting /tx/txGONE: 404: Transaction txGONE not found in the index')
+    )
+
+    await client.processWsMessage({ type: 'Tx', msgType: 'TX_CONFIRMED', txid: 'txGONE' })
+
+    expect(markTransactionsOrphaned).toHaveBeenCalledWith('txGONE')
+  })
+
+  it('handles TX_CONFIRMED with another chronik error → does not mark it orphaned', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+    // A txid containing "404" must not be mistaken for a not-found error.
+    jest.spyOn(client, 'fetchTxWithRetry').mockRejectedValue(
+      new Error('Failed getting /tx/ab404cd: 500: internal error')
+    )
+
+    await client.processWsMessage({ type: 'Tx', msgType: 'TX_CONFIRMED', txid: 'ab404cd' })
+
+    expect(markTransactionsOrphaned).not.toHaveBeenCalled()
+  })
+})
+
+describe('isChronikTxNotFoundError', () => {
+  it('matches chronik not-found errors', () => {
+    expect(isChronikTxNotFoundError(new Error('Failed getting /tx/abc: 404: Transaction abc not found in the index'))).toBe(true)
+    expect(isChronikTxNotFoundError(new Error('Transaction not found in the index'))).toBe(true)
+    expect(isChronikTxNotFoundError('404: Txid not found')).toBe(true)
+  })
+
+  it('does not match other errors, even for txids containing 404', () => {
+    expect(isChronikTxNotFoundError(new Error('Failed getting /tx/ab404cd: 500: internal error'))).toBe(false)
+    expect(isChronikTxNotFoundError(new Error('Failed getting /tx/ab404: 503: unavailable'))).toBe(false)
+    expect(isChronikTxNotFoundError(new Error('Error connecting to known Chronik instances'))).toBe(false)
+    expect(isChronikTxNotFoundError(new Error('Unable to decode error msg, chronik server is indexing or in error state'))).toBe(false)
+  })
+})
+
+describe('recheckUnconfirmedTransaction', () => {
+  const ADDRESS = 'ecash:qqkv9wr69ry2p9l53lxp635va4h86wv435995w8p2h'
+  let client: any
+
+  const addressWithTransaction = (confirmed: boolean): any => ({
+    address: { id: 'addr-1', address: ADDRESS, networkId: 1 },
+    transaction: {
+      hash: 'tx1',
+      amount: new Prisma.Decimal('0.01'),
+      timestamp: 1_700_000_000,
+      addressId: 'addr-1',
+      confirmed,
+      opReturn: ''
+    }
+  })
+
+  beforeEach(() => {
+    jest.clearAllMocks()
+    client = new ChronikBlockchainClient('ecash')
+    client.setInitialized()
+    jest.spyOn(client, 'handleUpdateClientPaymentStatus').mockResolvedValue(undefined)
+    jest.spyOn(client, 'broadcastIncomingTx').mockReturnValue({} as any)
+  })
+
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  it('stores a tx that made it into a block as confirmed and confirms its client payments', async () => {
+    jest.spyOn(client, 'fetchTxWithRetry').mockResolvedValue({
+      txid: 'tx1',
+      block: { hash: 'bh', height: 100, timestamp: 1_700_000_000 },
+      inputs: [],
+      outputs: []
+    })
+    jest.spyOn(client, 'getAddressesForTransaction').mockResolvedValue([addressWithTransaction(true)])
+    ;(upsertTransaction as jest.Mock).mockResolvedValue({
+      created: false,
+      tx: { address: { networkId: 1, address: ADDRESS } }
+    })
+
+    const result = await client.recheckUnconfirmedTransaction('tx1')
+
+    expect(result).toBe('confirmed')
+    expect(upsertTransaction).toHaveBeenCalledWith(expect.objectContaining({ hash: 'tx1', confirmed: true, timestamp: 1_700_000_000 }))
+    expect(client.handleUpdateClientPaymentStatus).toHaveBeenCalledWith(expect.anything(), '', 'CONFIRMED', ADDRESS)
+    expect(executeAddressTriggers).not.toHaveBeenCalled()
+    expect(markTransactionsOrphaned).not.toHaveBeenCalled()
+  })
+
+  it('leaves a tx that is still in the mempool as it is', async () => {
+    jest.spyOn(client, 'fetchTxWithRetry').mockResolvedValue({ txid: 'tx1', inputs: [], outputs: [] })
+    const addressesSpy = jest.spyOn(client, 'getAddressesForTransaction')
+
+    const result = await client.recheckUnconfirmedTransaction('tx1')
+
+    expect(result).toBe('unconfirmed')
+    expect(addressesSpy).not.toHaveBeenCalled()
+    expect(upsertTransaction).not.toHaveBeenCalled()
+    expect(markTransactionsOrphaned).not.toHaveBeenCalled()
+  })
+
+  it('marks a tx chronik no longer knows as orphaned', async () => {
+    jest.spyOn(client, 'fetchTxWithRetry').mockRejectedValue(
+      new Error('Failed getting /tx/tx1: 404: Transaction tx1 not found in the index')
+    )
+
+    const result = await client.recheckUnconfirmedTransaction('tx1')
+
+    expect(result).toBe('orphaned')
+    expect(markTransactionsOrphaned).toHaveBeenCalledWith('tx1')
+    expect(upsertTransaction).not.toHaveBeenCalled()
+  })
+
+  it('throws on other chronik errors without touching the tx', async () => {
+    jest.spyOn(client, 'fetchTxWithRetry').mockRejectedValue(new Error('Error connecting to known Chronik instances'))
+
+    await expect(client.recheckUnconfirmedTransaction('tx1')).rejects.toThrow('Error connecting to known Chronik instances')
+
+    expect(markTransactionsOrphaned).not.toHaveBeenCalled()
+    expect(upsertTransaction).not.toHaveBeenCalled()
+  })
+})
+
+describe('MultiBlockchainClient.recheckUnconfirmedTransaction', () => {
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  it('rechecks the tx with the client of its network', async () => {
+    await multiBlockchainClient.waitForStart()
+    const clients = (multiBlockchainClient as any).clients
+    const ecashSpy = jest.spyOn(clients.ecash, 'recheckUnconfirmedTransaction').mockResolvedValue('confirmed')
+    const bchSpy = jest.spyOn(clients.bitcoincash, 'recheckUnconfirmedTransaction').mockResolvedValue('orphaned')
+
+    await expect(multiBlockchainClient.recheckUnconfirmedTransaction('tx1', 'bitcoincash')).resolves.toBe('orphaned')
+
+    expect(bchSpy).toHaveBeenCalledWith('tx1')
+    expect(ecashSpy).not.toHaveBeenCalled()
+  })
+
+  it('rejects for an unknown network', async () => {
+    await expect(multiBlockchainClient.recheckUnconfirmedTransaction('tx1', 'nope')).rejects.toThrow('No chronik client for network nope')
   })
 })
 

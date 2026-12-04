@@ -1,6 +1,6 @@
 import { Worker } from 'bullmq'
 import { redisBullMQ } from 'redis/clientInstance'
-import { DEFAULT_WORKER_LOCK_DURATION } from 'constants/index'
+import { DEFAULT_WORKER_LOCK_DURATION, NETWORK_SLUGS_FROM_IDS, UNCONFIRMED_TX_CHECK_MAX_PER_RUN, UNCONFIRMED_TX_CHECK_MIN_AGE_SECONDS, UNCONFIRMED_TX_STALE_WARNING_AGE_SECONDS } from 'constants/index'
 import { clearBalanceCache } from 'redis/balanceCache'
 import { clearDashboardCache } from 'redis/dashboardCache'
 import { SyncProgressTracker } from 'redis/syncProgress'
@@ -8,7 +8,7 @@ import { fetchAllAddresses } from 'services/addressService'
 import { cleanupExpiredClientPayments } from 'services/clientPaymentService'
 import { multiBlockchainClient } from 'services/chronikService'
 import { invalidatePaymentSummaries, rebuildAgedPaymentSummaries, rebuildStalePaymentSummaries } from 'services/paymentSummaryService'
-import { connectAllTransactionsToPrices } from 'services/transactionService'
+import { connectAllTransactionsToPrices, fetchUnconfirmedTransactionsToRecheck } from 'services/transactionService'
 import { fetchAllUsers, fetchUsersForAddresses } from 'services/userService'
 
 import * as priceService from 'services/priceService'
@@ -214,5 +214,81 @@ export const cleanupClientPaymentsWorker = async (queueName: string): Promise<vo
 
   worker.on('failed', (job, err) => {
     console.error(`[CLIENT_PAYMENT CLEANUP] job ${job?.id as string}: FAILED — ${err.message}`)
+  })
+}
+
+export interface UnconfirmedTxVerificationSummary {
+  checked: number
+  confirmed: number
+  orphaned: number
+  stillUnconfirmed: number
+  failed: number
+}
+
+/**
+ * Makes sure txs stored as unconfirmed eventually end up confirmed or
+ * orphaned, in case the chronik websocket missed the message that would have
+ * done it. Looks up the oldest ones on chronik, one at a time and at most
+ * UNCONFIRMED_TX_CHECK_MAX_PER_RUN per run; ones seen too recently are left to
+ * the websocket handlers. A failed lookup is logged and retried on the next run.
+ */
+export async function verifyUnconfirmedTransactions (): Promise<UnconfirmedTxVerificationSummary> {
+  const now = Math.floor(Date.now() / 1000)
+  const txs = await fetchUnconfirmedTransactionsToRecheck(
+    now - UNCONFIRMED_TX_CHECK_MIN_AGE_SECONDS,
+    UNCONFIRMED_TX_CHECK_MAX_PER_RUN
+  )
+  console.log(`[UNCONFIRMED TX VERIFICATION] Found ${txs.length} unconfirmed txs to verify`)
+
+  const summary: UnconfirmedTxVerificationSummary = { checked: txs.length, confirmed: 0, orphaned: 0, stillUnconfirmed: 0, failed: 0 }
+  const staleBefore = now - UNCONFIRMED_TX_STALE_WARNING_AGE_SECONDS
+  for (const { hash, networkId, timestamp } of txs) {
+    const networkSlug = NETWORK_SLUGS_FROM_IDS[networkId]
+    try {
+      const result = await multiBlockchainClient.recheckUnconfirmedTransaction(hash, networkSlug)
+      if (result === 'confirmed') {
+        summary.confirmed += 1
+        console.log(`[UNCONFIRMED TX VERIFICATION] tx ${hash} was confirmed, updated it`)
+      } else if (result === 'orphaned') {
+        summary.orphaned += 1
+        console.log(`[UNCONFIRMED TX VERIFICATION] tx ${hash} not found on ${networkSlug}, marked as orphaned`)
+      } else {
+        summary.stillUnconfirmed += 1
+        if (timestamp < staleBefore) {
+          console.warn(`[UNCONFIRMED TX VERIFICATION] WARNING: tx ${hash} on ${networkSlug} is over ${UNCONFIRMED_TX_STALE_WARNING_AGE_SECONDS / 3600}h old and still in the mempool`)
+        }
+      }
+    } catch (err: any) {
+      summary.failed += 1
+      console.error(`[UNCONFIRMED TX VERIFICATION] Error checking tx ${hash} on ${networkSlug}: ${String(err?.message ?? err)}`)
+    }
+  }
+
+  console.log(
+    `[UNCONFIRMED TX VERIFICATION] Finished: ${summary.confirmed} confirmed, ${summary.orphaned} orphaned, ` +
+    `${summary.stillUnconfirmed} still unconfirmed, ${summary.failed} failed`
+  )
+  return summary
+}
+
+export const verifyUnconfirmedTransactionsWorker = async (queueName: string): Promise<void> => {
+  const worker = new Worker(
+    queueName,
+    async (job) => {
+      console.log(`[UNCONFIRMED TX VERIFICATION] job ${job.id as string}: checking unconfirmed transactions...`)
+      await verifyUnconfirmedTransactions()
+    },
+    {
+      connection: redisBullMQ,
+      lockDuration: DEFAULT_WORKER_LOCK_DURATION
+    }
+  )
+
+  worker.on('completed', job => {
+    console.log(`[UNCONFIRMED TX VERIFICATION] job ${job.id as string}: completed successfully`)
+  })
+
+  worker.on('failed', (job, err) => {
+    console.error(`[UNCONFIRMED TX VERIFICATION] job ${job?.id as string}: FAILED — ${err.message}`)
   })
 }
