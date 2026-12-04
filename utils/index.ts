@@ -21,6 +21,19 @@ export const filterAddressesBySearch = function (addresses: string[], query: str
   return addresses.filter(address => address.toLowerCase().includes(term))
 }
 
+// Largest amount first. Stable, so equal amounts keep their original order.
+// Returns a new array.
+export const sortByAmountDesc = function <T extends { amount: Prisma.Decimal }>(list: T[]): T[] {
+  return list
+    .map((item, position) => ({ item, position }))
+    .sort((a, b) => {
+      // Wrapped so amounts that went through JSON (strings) also compare right
+      const byAmount = new Prisma.Decimal(b.item.amount).comparedTo(new Prisma.Decimal(a.item.amount))
+      return byAmount !== 0 ? byAmount : a.position - b.position
+    })
+    .map(({ item }) => item)
+}
+
 export const formatAddressWithEllipsis = (addressString: string): string => {
   const prefixLength = addressString.startsWith('bitcoin') ? 16 : 10
   const suffixLength = 5
