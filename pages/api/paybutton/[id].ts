@@ -76,6 +76,12 @@ export default async (
         case RESPONSE_MESSAGES.PAYBUTTON_NAME_ALREADY_EXISTS_400.message:
           res.status(400).json(RESPONSE_MESSAGES.PAYBUTTON_NAME_ALREADY_EXISTS_400)
           break
+        case RESPONSE_MESSAGES.INVALID_INPUT_400.message:
+          res.status(400).json(RESPONSE_MESSAGES.INVALID_INPUT_400)
+          break
+        case RESPONSE_MESSAGES.NO_WALLET_FOUND_404.message:
+          res.status(404).json(RESPONSE_MESSAGES.NO_WALLET_FOUND_404)
+          break
         case RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400.message:
           res.status(400).json(RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400)
           break

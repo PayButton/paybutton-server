@@ -12,6 +12,7 @@ export interface UpdatePaybuttonInput {
   description?: string
   userId: string
   prefixedAddressList?: string[]
+  walletId?: string
 }
 
 export interface CreatePaybuttonInput {
@@ -329,6 +330,20 @@ export async function updatePaybutton (params: UpdatePaybuttonInput): Promise<Up
     })
   }
 
+  // The wallet, if sent, must exist and belong to the user
+  if (params.walletId !== undefined) {
+    const wallet = await prisma.wallet.findUnique({
+      where: { id: params.walletId },
+      select: { providerUserId: true }
+    })
+    if (wallet === null) {
+      throw new Error(RESPONSE_MESSAGES.NO_WALLET_FOUND_404.message)
+    }
+    if (wallet.providerUserId !== params.userId) {
+      throw new Error(RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400.message)
+    }
+  }
+
   // List with paybuttons addresses ids, before updating
   const paybuttonOldAddressesIds = (await prisma.address.findMany({
     where: {
@@ -381,8 +396,21 @@ export async function updatePaybutton (params: UpdatePaybuttonInput): Promise<Up
     userId: params.userId,
     addressIdListToAdd,
     addressIdListToRemove,
-    paybuttonIdToIgnore: params.paybuttonId
+    paybuttonIdToIgnore: params.paybuttonId,
+    walletId: params.walletId
   })
+
+  // Wallets are set per address, so moving the button to a wallet moves
+  // all of its addresses (including ones it shares with other buttons).
+  if (params.walletId !== undefined && paybuttonNewAddressesIds.length > 0) {
+    await prisma.addressesOnUserProfiles.updateMany({
+      where: {
+        userId: params.userId,
+        addressId: { in: paybuttonNewAddressesIds }
+      },
+      data: { walletId: params.walletId }
+    })
+  }
 
   // Get new addresses (for this button) that already exist in some
   // other button, to tell them apart from the ones created just now.
