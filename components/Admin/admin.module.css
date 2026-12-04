@@ -103,3 +103,19 @@
   word-break: break-all;
   font-family: monospace;
 }
+
+.address_search {
+  width: 100%;
+  max-width: 480px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--secondary-text-color);
+  border-radius: 6px;
+  font-size: 14px;
+}
+
+.search_count {
+  font-size: 14px;
+  font-weight: normal;
+  color: var(--secondary-text-color);
+}

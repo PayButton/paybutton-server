@@ -1,7 +1,9 @@
 import prisma from 'prisma-local/clientInstance'
 import * as paybuttonService from 'services/paybuttonService'
+import { CacheSet } from 'redis/index'
 import { prismaMock } from 'prisma-local/mockedClient'
-import { mockedPaybutton, mockedPaybuttonList, mockedNetwork, mockedWalletsOnUserProfile, mockedXECAddress } from '../mockedObjects'
+import { mockedPaybutton, mockedPaybuttonList, mockedNetwork, mockedWalletsOnUserProfile, mockedXECAddress, mockedWallet } from '../mockedObjects'
+import { RESPONSE_MESSAGES } from 'constants/index'
 
 describe('Fetch services', () => {
   it('Should fetch paybutton by id', async () => {
@@ -54,6 +56,15 @@ describe('Create services', () => {
     const result = await paybuttonService.createPaybutton(createPaybuttonInput)
     expect(result.paybutton).toEqual(mockedPaybutton)
     expect(result.createdAddresses).toEqual([mockedPaybutton.addresses[0].address.address])
+
+    // Once the button is saved, a failure to clear the dashboard cache must not
+    // fail the creation: the caller still has to sync and subscribe its addresses.
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+    const clearCache = jest.spyOn(CacheSet, 'paybuttonCreation').mockRejectedValueOnce(new Error('redis down'))
+    const resultWithoutCacheClear = await paybuttonService.createPaybutton(createPaybuttonInput)
+    expect(clearCache).toHaveBeenCalledWith({ userId: 'mocked-uid' })
+    expect(resultWithoutCacheClear.paybutton).toEqual(mockedPaybutton)
+    jest.restoreAllMocks()
   })
 })
 
@@ -103,6 +114,12 @@ describe('Update services', () => {
 
     prismaMock.network.findUnique.mockResolvedValue(mockedNetwork)
     prisma.network.findUnique = prismaMock.network.findUnique
+    prismaMock.wallet.findUnique.mockResolvedValue(mockedWallet)
+    prisma.wallet.findUnique = prismaMock.wallet.findUnique
+    prismaMock.addressesOnUserProfiles.updateMany.mockResolvedValue({ count: 0 })
+    prisma.addressesOnUserProfiles.updateMany = prismaMock.addressesOnUserProfiles.updateMany
+    prismaMock.paybutton.findUnique.mockResolvedValue({ ...mockedPaybutton, providerUserId: 'mocked-uid' })
+    prisma.paybutton.findUnique = prismaMock.paybutton.findUnique
     const updatePaybuttonInput = {
       userId: 'mocked-uid',
       name: 'mocked-name',
@@ -113,5 +130,85 @@ describe('Update services', () => {
     const result = await paybuttonService.updatePaybutton(updatePaybuttonInput)
     expect(result.paybutton).toEqual(mockedPaybutton)
     expect(result.createdAddresses).toEqual([])
+  })
+
+  describe('Changing the wallet', () => {
+    const baseInput = {
+      userId: 'mocked-uid',
+      name: 'mocked-name',
+      paybuttonId: 'mocked-uuid'
+    }
+    const buttonAddresses = mockedPaybutton.addresses.map(conn => conn.address)
+
+    beforeEach(() => {
+      prismaMock.paybutton.update.mockResolvedValue(mockedPaybutton)
+      prisma.paybutton.update = prismaMock.paybutton.update
+      prismaMock.address.findMany.mockResolvedValue(buttonAddresses)
+      prisma.address.findMany = prismaMock.address.findMany
+      prismaMock.$transaction.mockImplementation(
+        (fn: (prisma: any) => any) => {
+          return fn(prisma)
+        }
+      )
+      prisma.$transaction = prismaMock.$transaction
+      prismaMock.addressesOnUserProfiles.updateMany.mockReset()
+      prismaMock.addressesOnUserProfiles.updateMany.mockResolvedValue({ count: buttonAddresses.length })
+      prisma.addressesOnUserProfiles.updateMany = prismaMock.addressesOnUserProfiles.updateMany
+      prisma.wallet.findUnique = prismaMock.wallet.findUnique
+      prismaMock.paybutton.findUnique.mockResolvedValue({ ...mockedPaybutton, providerUserId: 'mocked-uid' })
+      prisma.paybutton.findUnique = prismaMock.paybutton.findUnique
+    })
+
+    it('Moves all of the button addresses to the wallet', async () => {
+      prismaMock.wallet.findUnique.mockResolvedValue(mockedWallet)
+      await paybuttonService.updatePaybutton({ ...baseInput, walletId: mockedWallet.id })
+      expect(prismaMock.addressesOnUserProfiles.updateMany).toHaveBeenCalledWith({
+        where: {
+          userId: 'mocked-uid',
+          addressId: { in: buttonAddresses.map(a => a.id) }
+        },
+        data: { walletId: mockedWallet.id }
+      })
+    })
+
+    it('Does not touch wallets if none was sent', async () => {
+      await paybuttonService.updatePaybutton(baseInput)
+      expect(prismaMock.addressesOnUserProfiles.updateMany).not.toHaveBeenCalled()
+    })
+
+    it('Throws if the wallet does not exist', async () => {
+      prismaMock.wallet.findUnique.mockResolvedValue(null)
+      await expect(paybuttonService.updatePaybutton({ ...baseInput, walletId: 'nope' }))
+        .rejects.toThrow(RESPONSE_MESSAGES.NO_WALLET_FOUND_404.message)
+      expect(prismaMock.addressesOnUserProfiles.updateMany).not.toHaveBeenCalled()
+    })
+
+    it('Throws if the wallet belongs to another user', async () => {
+      prismaMock.wallet.findUnique.mockResolvedValue({ ...mockedWallet, providerUserId: 'other-uid' })
+      await expect(paybuttonService.updatePaybutton({ ...baseInput, walletId: mockedWallet.id }))
+        .rejects.toThrow(RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400.message)
+      expect(prismaMock.addressesOnUserProfiles.updateMany).not.toHaveBeenCalled()
+    })
+  })
+
+  it('Should refuse to update a paybutton that belongs to another user', async () => {
+    prismaMock.paybutton.findUnique.mockResolvedValue({ ...mockedPaybutton, providerUserId: 'other-uid' })
+    prisma.paybutton.findUnique = prismaMock.paybutton.findUnique
+    prismaMock.paybutton.update.mockClear()
+    await expect(paybuttonService.updatePaybutton({
+      userId: 'mocked-uid',
+      name: 'hijacked',
+      paybuttonId: 'mocked-uuid'
+    })).rejects.toThrow(RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400.message)
+    expect(prismaMock.paybutton.update).not.toHaveBeenCalled()
+  })
+
+  it('Should fail to update a paybutton that does not exist', async () => {
+    prismaMock.paybutton.findUnique.mockResolvedValue(null)
+    prisma.paybutton.findUnique = prismaMock.paybutton.findUnique
+    await expect(paybuttonService.updatePaybutton({
+      userId: 'mocked-uid',
+      paybuttonId: 'nonexistent-uuid'
+    })).rejects.toThrow(RESPONSE_MESSAGES.NO_BUTTON_FOUND_404.message)
   })
 })

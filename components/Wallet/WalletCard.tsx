@@ -10,6 +10,7 @@ import { WalletWithAddressesWithPaybuttons, WalletPaymentInfo } from 'services/w
 import { AddressWithPaybuttons } from 'services/addressService'
 import { XEC_NETWORK_ID, BCH_NETWORK_ID } from 'constants/index'
 import { UserNetworksInfo } from 'services/networkService'
+import SyncingIndicator from 'components/SyncingIndicator'
 
 interface IProps {
   wallet: WalletWithAddressesWithPaybuttons
@@ -55,7 +56,7 @@ const component: FunctionComponent<IProps> = ({ wallet, paymentInfo, userAddress
       <div className={style.info_ctn}>
         {
           isSyncing
-            ? <p>Syncing transactions...</p>
+            ? <SyncingIndicator text='Syncing transactions...' />
             : <>
               { paymentInfo.XECBalance > new Prisma.Decimal(0) &&
               <div className={style.info_item}>

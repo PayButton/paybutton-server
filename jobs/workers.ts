@@ -3,11 +3,11 @@ import { redisBullMQ } from 'redis/clientInstance'
 import { DEFAULT_WORKER_LOCK_DURATION } from 'constants/index'
 import { clearBalanceCache } from 'redis/balanceCache'
 import { clearDashboardCache } from 'redis/dashboardCache'
-import { clearPaymentCacheForAddress } from 'redis/paymentCache'
 import { SyncProgressTracker } from 'redis/syncProgress'
 import { fetchAllAddresses } from 'services/addressService'
 import { cleanupExpiredClientPayments } from 'services/clientPaymentService'
 import { multiBlockchainClient } from 'services/chronikService'
+import { invalidatePaymentSummaries, rebuildAgedPaymentSummaries, rebuildStalePaymentSummaries } from 'services/paymentSummaryService'
 import { connectAllTransactionsToPrices } from 'services/transactionService'
 import { fetchAllUsers, fetchUsersForAddresses } from 'services/userService'
 
@@ -15,34 +15,11 @@ import * as priceService from 'services/priceService'
 
 const ADDRESS_INVALIDATION_BATCH_SIZE = 100
 
-interface AddressCacheInvalidationResult {
-  paymentFailures: number
-  balanceFailures: number
-}
-
-const invalidateAddressCaches = async (
-  address: string
-): Promise<AddressCacheInvalidationResult> => {
-  let paymentFailures = 0
-  let balanceFailures = 0
-  try {
-    await clearPaymentCacheForAddress(address)
-  } catch {
-    paymentFailures = 1
-  }
-  try {
-    await clearBalanceCache(address)
-  } catch {
-    balanceFailures = 1
-  }
-  return { paymentFailures, balanceFailures }
-}
-
 /**
- * Drop Redis payment-week, balance, and dashboard caches after bulk blockchain sync,
- * for the addresses whose txs changed and the users who own them. Rebuild is lazy
- * on the next API request. Every other cache stays warm: wiping all of them made
- * each user's next page load rebuild their whole history from the DB.
+ * After a bulk blockchain sync: mark the payment summaries of the addresses
+ * whose txs changed stale (the summaries worker rebuilds them from the DB) and
+ * drop their balance caches and their users' dashboard caches. Everything else
+ * stays as it is.
  * Addresses whose txs were newly linked to prices are invalidated separately by
  * connectAllTransactionsToPrices. If the changed set is unknown (the sync failed
  * part-way), falls back to invalidating everything.
@@ -57,17 +34,24 @@ export async function invalidateCachesAfterBlockchainSync (changedAddresses: str
       ? `[CACHE]: Invalidating caches for all ${addresses.length} addresses after blockchain sync (changed addresses unknown)...`
       : `[CACHE]: Invalidating caches for ${addresses.length} addresses changed by blockchain sync...`
   )
-  let paymentCacheFailures = 0
+  let summaryFailures = 0
+  try {
+    await invalidatePaymentSummaries(invalidateAll ? 'all' : { addresses })
+  } catch {
+    summaryFailures = addresses.length
+  }
   let balanceCacheFailures = 0
   for (let i = 0; i < addresses.length; i += ADDRESS_INVALIDATION_BATCH_SIZE) {
     const batch = addresses.slice(i, i + ADDRESS_INVALIDATION_BATCH_SIZE)
-    const results = await Promise.all(
-      batch.map(async (a) => await invalidateAddressCaches(a))
+    await Promise.all(
+      batch.map(async (a) => {
+        try {
+          await clearBalanceCache(a)
+        } catch {
+          balanceCacheFailures += 1
+        }
+      })
     )
-    for (const r of results) {
-      paymentCacheFailures += r.paymentFailures
-      balanceCacheFailures += r.balanceFailures
-    }
   }
   const users = invalidateAll ? await fetchAllUsers() : await fetchUsersForAddresses(addresses)
   let dashboardCacheFailures = 0
@@ -81,16 +65,16 @@ export async function invalidateCachesAfterBlockchainSync (changedAddresses: str
     })
   )
   const totalFailures =
-    paymentCacheFailures + balanceCacheFailures + dashboardCacheFailures
+    summaryFailures + balanceCacheFailures + dashboardCacheFailures
   if (totalFailures > 0) {
     console.warn(
       `[CACHE]: Cache invalidation completed with ${totalFailures} failure(s) ` +
-      `(payment: ${paymentCacheFailures}, balance: ${balanceCacheFailures}, ` +
+      `(payment summary: ${summaryFailures}, balance: ${balanceCacheFailures}, ` +
       `dashboard: ${dashboardCacheFailures}). DB sync already succeeded.`
     )
   }
   console.log(
-    `[CACHE]: Invalidated payment/balance caches for ${addresses.length} addresses ` +
+    `[CACHE]: Invalidated payment summaries and balance caches for ${addresses.length} addresses ` +
     `and dashboard caches for ${users.length} users.`
   )
 }
@@ -185,6 +169,28 @@ export const linkUnpricedTransactionsWorker = async (queueName: string): Promise
 
   worker.on('failed', (job, err) => {
     console.error(`[PRICES] job ${job?.id as string}: linking txs without prices FAILED — ${err.message}`)
+  })
+}
+
+// Rebuilds the payment summaries (what dashboards are built from) of addresses
+// marked stale by a sync or by price linking, and of addresses that have none
+// yet. The first run after the migration that added them builds all of them.
+// Then, as a safety net, a few of those that haven't been rebuilt for a week.
+export const rebuildPaymentSummariesWorker = async (queueName: string): Promise<void> => {
+  const worker = new Worker(
+    queueName,
+    async () => {
+      await rebuildStalePaymentSummaries()
+      await rebuildAgedPaymentSummaries()
+    },
+    {
+      connection: redisBullMQ,
+      lockDuration: DEFAULT_WORKER_LOCK_DURATION
+    }
+  )
+
+  worker.on('failed', (job, err) => {
+    console.error(`[SUMMARY] job ${job?.id as string}: rebuilding stale payment summaries FAILED — ${err.message}`)
   })
 }
 

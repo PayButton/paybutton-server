@@ -1,8 +1,8 @@
-import { CLIENT_PAYMENT_EXPIRATION_TIME, CURRENT_PRICE_REPEAT_DELAY, PRICE_LINKING_REPEAT_DELAY } from 'constants/index'
+import { CLIENT_PAYMENT_EXPIRATION_TIME, CURRENT_PRICE_REPEAT_DELAY, PAYMENT_SUMMARY_REBUILD_REPEAT_DELAY, PRICE_LINKING_REPEAT_DELAY } from 'constants/index'
 import { Queue } from 'bullmq'
 import { redisBullMQ } from 'redis/clientInstance'
 import EventEmitter from 'events'
-import { syncCurrentPricesWorker, syncBlockchainAndPricesWorker, cleanupClientPaymentsWorker, linkUnpricedTransactionsWorker } from './workers'
+import { syncCurrentPricesWorker, syncBlockchainAndPricesWorker, cleanupClientPaymentsWorker, linkUnpricedTransactionsWorker, rebuildPaymentSummariesWorker } from './workers'
 
 EventEmitter.defaultMaxListeners = 20
 
@@ -12,11 +12,13 @@ const main = async (): Promise<void> => {
   const blockchainQueue = new Queue('blockchainSync', { connection: redisBullMQ })
   const cleanupQueue = new Queue('clientPaymentCleanup', { connection: redisBullMQ })
   const priceLinkingQueue = new Queue('priceLinking', { connection: redisBullMQ })
+  const paymentSummariesQueue = new Queue('paymentSummaries', { connection: redisBullMQ })
 
   await pricesQueue.obliterate({ force: true })
   await blockchainQueue.obliterate({ force: true })
   await cleanupQueue.obliterate({ force: true })
   await priceLinkingQueue.obliterate({ force: true })
+  await paymentSummariesQueue.obliterate({ force: true })
 
   // Start blockchain sync first; current prices job starts only after it completes
   await blockchainQueue.add('syncBlockchainAndPrices',
@@ -73,6 +75,24 @@ const main = async (): Promise<void> => {
     }
   )
   await linkUnpricedTransactionsWorker(priceLinkingQueue.name)
+
+  // Runs right away and then periodically, independent of the blockchain sync:
+  // dashboards flag their data as still being calculated while an address's
+  // summary is stale, and a long sync shouldn't keep them waiting.
+  await paymentSummariesQueue.add(
+    'rebuildStalePaymentSummaries',
+    {},
+    {
+      jobId: 'rebuildStalePaymentSummaries',
+      removeOnComplete: true,
+      removeOnFail: true,
+      repeat: {
+        every: PAYMENT_SUMMARY_REBUILD_REPEAT_DELAY,
+        immediately: true
+      }
+    }
+  )
+  await rebuildPaymentSummariesWorker(paymentSummariesQueue.name)
 }
 
 void main()

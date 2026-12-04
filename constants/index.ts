@@ -6,6 +6,10 @@ export interface ResponseMessage {
 }
 export const TX_PAGE_SIZE_LIMIT = 2000
 export const ADDRESS_TX_PAGE_SIZE_LIMIT = 500
+// Above this many addresses, a page of txs in timestamp order is read with one
+// query over all of them instead of one index range per address (see
+// fetchTxIdPageByTimestamp).
+export const TX_PAGE_MERGE_MAX_ADDRESSES = 200
 export const RESPONSE_MESSAGES = {
   SUCCESSFULLY_SYNCED_200: { statusCode: 200, message: 'Successfully synced.' },
   STARTED_SYNC_200: { statusCode: 200, message: 'Sync started.' },
@@ -56,6 +60,7 @@ export const RESPONSE_MESSAGES = {
   },
   INVALID_PRICE_STATE_400: { statusCode: 400, message: 'Missing expected quote price for transaction.' },
   COULD_NOT_GET_BLOCK_INFO_500: { statusCode: 500, message: "Couldn't get block info." },
+  CHRONIK_UNAVAILABLE_503: { statusCode: 503, message: 'Blockchain indexer is unavailable, try again later.' },
   NETWORK_SLUG_NOT_PROVIDED_400: { statusCode: 400, message: "'networkSlug' not provided." },
   QUOTE_SLUG_NOT_PROVIDED_400: { statusCode: 400, message: "'quoteSlug' not provided." },
   NO_CURRENT_PRICES_FOUND_404: { statusCode: 404, message: 'Current prices not found.' },
@@ -173,6 +178,10 @@ export const PRICE_API_MAX_RETRIES = 1
 // When backfilling missing price days, up to this many days are fetched one by one;
 // more than this uses a single bulk request instead.
 export const PRICE_BACKFILL_PER_DAY_FETCH_LIMIT = 5
+// When a payment trigger needs the value of a tx whose day has no price (e.g.
+// right after midnight, before that day's price is available), the price of the
+// nearest day with one is used instead, if it is at most this many days away.
+export const TRIGGER_PRICE_FALLBACK_MAX_DAYS = 3
 
 export const SYNC_TXS_JOBS_MAX_RETRIES = 3
 export const SYNC_TXS_JOBS_RETRY_DELAY = 2000
@@ -206,24 +215,49 @@ export type BLOCKCHAIN_CLIENT_OPTIONS = 'chronik'
 export const UPSERT_TRANSACTION_PRICES_ON_DB_TIMEOUT = 15000
 export const DEFAULT_TX_PAGE_SIZE = 100
 
-export const PAYMENT_WEEK_KEY_FORMAT = 'YYYY:WW'
-
-// After a payment cache rebuild of an address fails, further rebuild requests
-// for it are skipped for this long instead of restarting the full read on every
-// dashboard load or new tx.
-export const CACHE_REBUILD_FAILURE_BACKOFF_MS = 10 * 60 * 1000
-// A rebuild invalidated while it was reading writes its result anyway and then
-// re-applies the txs touched since it started. The start is moved back by this
-// margin to cover clock skew between app (updatedAt) and DB (createdAt) clocks.
-export const CACHE_CATCH_UP_MARGIN_MS = 5 * 60 * 1000
-// Catch-up passes (each re-applying what changed during the previous one)
-// before giving up on an address that keeps changing.
-export const CACHE_CATCH_UP_MAX_ROUNDS = 5
-// Payment cache keys checked for existence per Redis pipeline round trip.
-export const CACHE_EXISTS_BATCH_SIZE = 1000
-// Payment cache week keys fetched per MGET. Kept smaller than the EXISTS batch
-// since each value holds a whole week of payments.
-export const CACHE_MGET_BATCH_SIZE = 200
+// Width of the buckets address payments are pre-aggregated in (see
+// paymentSummaryService). 15 minutes because every timezone's UTC offset is a
+// multiple of it, so buckets never straddle a day boundary of any timezone.
+export const PAYMENT_SUMMARY_BUCKET_SECONDS = 15 * 60
+// Txs of an address summarized per DB transaction when rebuilding its summary.
+export const PAYMENT_SUMMARY_REBUILD_WINDOW_TXS = 50000
+// Summary rows written per INSERT.
+export const PAYMENT_SUMMARY_INSERT_BATCH_SIZE = 5000
+// Addresses marked stale per statement.
+export const PAYMENT_SUMMARY_INVALIDATION_BATCH_SIZE = 1000
+// A batch of txs touching more buckets of one address than this marks the
+// address stale (to be rebuilt whole) instead of refreshing each bucket.
+export const PAYMENT_SUMMARY_MAX_BUCKETS_PER_REFRESH = 20
+// Stale addresses fetched per query by the periodic rebuild.
+export const PAYMENT_SUMMARY_STALE_PAGE_SIZE = 500
+export const PAYMENT_SUMMARY_WRITE_TIMEOUT = 5 * 60 * 1000
+// How long a summary write waits for a DB connection from the pool.
+export const PAYMENT_SUMMARY_WRITE_MAX_WAIT = 15 * 1000
+// Summary rebuilds running at once in a process. Each holds a DB connection
+// while it runs, and after a deploy every dashboard load may ask for some.
+export const PAYMENT_SUMMARY_REBUILD_CONCURRENCY = 2
+// Tries per summary write that hits a deadlock or lock wait timeout.
+export const PAYMENT_SUMMARY_WRITE_MAX_TRIES = 3
+// After an address's summary rebuild fails, further requests for it in the same
+// process are skipped for this long instead of retrying on every dashboard poll.
+export const PAYMENT_SUMMARY_REBUILD_FAILURE_BACKOFF_MS = 10 * 60 * 1000
+// How often the jobs process rebuilds stale payment summaries.
+export const PAYMENT_SUMMARY_REBUILD_REPEAT_DELAY = 5 * 60 * 1000
+// A summary not rebuilt for this long becomes due for a rebuild even though
+// nothing marked it stale. Everything that keeps a summary current can fail to
+// (a lost stale mark, a race between two writers), and this is what eventually
+// corrects it. It is when the rebuild is due, not a deadline for it.
+export const PAYMENT_SUMMARY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+// Summaries that reach that age together (all of them, a week after the first
+// run) are rebuilt over this long rather than in one go.
+export const PAYMENT_SUMMARY_AGED_REBUILD_SPREAD_MS = 24 * 60 * 60 * 1000
+// How long one of those is left alone after its rebuild fails, so that the ones
+// that keep failing don't take the place of the others in every pass.
+export const PAYMENT_SUMMARY_AGED_REBUILD_RETRY_MS = 24 * 60 * 60 * 1000
+// A cached dashboard is dropped when one of its user's addresses gets a tx. The
+// TTL covers what doesn't: the day rolling over, today's prices changing and
+// stale summaries being rebuilt.
+export const DASHBOARD_CACHE_TTL_SECONDS = 60
 
 export const PRIMARY_XEC_COLOR = '#0074C2'
 export const SECONDARY_XEC_COLOR = '#FFFFFF'
@@ -307,6 +341,15 @@ export const CHRONIK_WS_BASE_DELAY_MS = 5000
 export const CHRONIK_HTTP_MAX_TRIES = 3
 // Initial delay between retries in milliseconds. This is multiplied by 2 for each retry.
 export const CHRONIK_HTTP_BASE_DELAY_MS = 1000
+// Longest a single chronik HTTP attempt may take. chronik-client sets no timeout
+// of its own, so an unresponsive (rather than refusing) server would hang forever.
+export const CHRONIK_HTTP_ATTEMPT_TIMEOUT_MS = 30000
+// Total time budget for chronik calls made while answering a web request
+// (balance, tx details, network status), retries included.
+export const CHRONIK_REQUEST_TIMEOUT_MS = 10000
+// After a web request finds a network's chronik unavailable, further web requests
+// for that network fail right away for this long instead of each waiting out the timeout.
+export const CHRONIK_UNAVAILABLE_BACKOFF_MS = 30000
 
 /* WIP RENAME ALL THOSE */
 // When fetching some address transactions, number of transactions to fetch at a time.
@@ -326,6 +369,11 @@ export const TRIGGER_POST_CONCURRENCY = 100
 export const TRIGGER_EMAIL_CONCURRENCY = 100
 
 export const TRIGGER_LOG_BATCH_SIZE = 200
+
+// Email and post trigger credits are a daily allowance, refilled to the user's
+// daily limit on the first use of each UTC day. An unlimited ("Inf") limit is
+// stored as this value, the largest the credits columns can hold.
+export const MAX_TRIGGER_CREDITS = 2_147_483_647
 
 export const PRICES_CONNECTION_BATCH_SIZE = 1_000
 // interactive $transaction timeout in ms (for batched delete + createMany of prices)

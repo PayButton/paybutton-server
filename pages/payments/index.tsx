@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import supertokensNode from 'supertokens-node'
 import * as SuperTokensConfig from '../../config/backendConfig'
 import Session from 'supertokens-node/recipe/session'
@@ -26,7 +26,6 @@ import InvoiceModal from 'components/Transaction/InvoiceModal'
 import { TransactionWithAddressAndPricesAndInvoices } from 'services/transactionService'
 import { fetchOrganizationForUser } from 'services/organizationService'
 import { InvoiceWithTransaction } from 'services/invoiceService'
-import Loading from 'components/Loading'
 
 export const getServerSideProps: GetServerSideProps = async (context) => {
   // this runs on the backend, so we must call init on supertokens-node SDK
@@ -46,8 +45,10 @@ export const getServerSideProps: GetServerSideProps = async (context) => {
 
   if (session === undefined) return
   const userId = session.getUserId()
-  const user = await fetchUserWithSupertokens(userId)
-  const organization = await fetchOrganizationForUser(userId)
+  const [user, organization] = await Promise.all([
+    fetchUserWithSupertokens(userId),
+    fetchOrganizationForUser(userId)
+  ])
 
   removeUnserializableFields(user.userProfile)
   let serializableOrg = null
@@ -77,7 +78,6 @@ export default function Payments ({ user, userId, organization }: PaybuttonsProp
   const [selectedTransactionYears, setSelectedTransactionYears] = useState<number[]>([])
 
   const [loading, setLoading] = useState(false)
-  const [pageLoading, setPageLoading] = useState(true)
   const [buttons, setButtons] = useState<any[]>([])
   const [selectedButtonIds, setSelectedButtonIds] = useState<any[]>([])
   const [showFilters, setShowFilters] = useState<boolean>(false)
@@ -143,12 +143,37 @@ export default function Payments ({ user, userId, organization }: PaybuttonsProp
     setInvoiceMode('view')
     setIsModalOpen(true)
   }
+  // The table loads its first page when it mounts: only filter changes after
+  // that need a reload, or the first page would be fetched twice.
+  const filtersInitialized = useRef(false)
   useEffect(() => {
+    if (!filtersInitialized.current) {
+      filtersInitialized.current = true
+      return
+    }
     setRefreshCount(prev => prev + 1)
   }, [selectedButtonIds, selectedTransactionYears, endDate])
 
+  // The payment count only depends on the filters, so it is fetched again when
+  // they change rather than with every page and every sort.
+  const paymentsCount = useRef<{ url: string, count: Promise<number> } | null>(null)
+  const fetchPaymentsCount = async (url: string): Promise<number> => {
+    if (paymentsCount.current?.url !== url) {
+      const count = (async () => {
+        const res = await fetch(url, { headers: { Timezone: timezone } })
+        if (!res.ok) throw new Error(`Failed to fetch payments count: ${res.status}`)
+        return await res.json()
+      })()
+      paymentsCount.current = { url, count }
+      count.catch(() => {
+        if (paymentsCount.current?.count === count) paymentsCount.current = null
+      })
+    }
+    return await paymentsCount.current.count
+  }
+
   const fetchPaybuttons = async (): Promise<any> => {
-    const res = await fetch(`/api/paybuttons?userId=${user?.userProfile.id}`, {
+    const res = await fetch('/api/paybuttons', {
       method: 'GET'
     })
     if (res.status === 200) {
@@ -168,19 +193,22 @@ export default function Payments ({ user, userId, organization }: PaybuttonsProp
       return []
     }
   }
+  // Only the filters and the export button need these: the table loads its
+  // payments at the same time.
   const getDataAndSetUpCurrencyCSV = async (): Promise<void> => {
-    const paybuttons = await fetchPaybuttons()
-    const years = await fetchTransactionYears()
+    const [paybuttons, years] = await Promise.all([
+      fetchPaybuttons(),
+      fetchTransactionYears()
+    ])
     const networkIds: Set<number> = new Set()
-    setButtons(paybuttons)
+    setButtons(paybuttons ?? [])
 
-    paybuttons.forEach((p: { addresses: any[] }) => {
+    paybuttons?.forEach((p: { addresses: any[] }) => {
       return p.addresses.forEach((c: { address: { networkId: number } }) => networkIds.add(c.address.networkId))
     })
 
     setPaybuttonNetworks(networkIds)
     setTransactionYears(years)
-    setPageLoading(false)
   }
 
   useEffect(() => {
@@ -224,28 +252,24 @@ export default function Payments ({ user, userId, organization }: PaybuttonsProp
         paymentsCountUrl += `${paymentsCountUrl.includes('?') ? '&' : '?'}endDate=${endDate}`
       }
 
-      const [paymentsResponse, paymentsCountResponse] = await Promise.all([
-        fetch(url, {
+      const fetchPayments = async (): Promise<[]> => {
+        const paymentsResponse = await fetch(url, {
           headers: {
             Timezone: timezone
           }
-        }),
-        fetch(paymentsCountUrl, {
-          headers: { Timezone: timezone }
         })
-      ])
-
-      if (!paymentsResponse.ok || !paymentsCountResponse.ok) {
-        console.log('paymentsResponse status', paymentsResponse.status)
-        console.log('paymentsResponse status text', paymentsResponse.statusText)
-        console.log('paymentsResponse body', paymentsResponse.body)
-        console.log('paymentsResponse json', await paymentsResponse.json())
-        throw new Error('Failed to fetch payments or count')
+        if (!paymentsResponse.ok) {
+          console.log('paymentsResponse status', paymentsResponse.status)
+          console.log('paymentsResponse status text', paymentsResponse.statusText)
+          console.log('paymentsResponse json', await paymentsResponse.json())
+          throw new Error('Failed to fetch payments')
+        }
+        return await paymentsResponse.json()
       }
 
       const [payments, totalCount] = await Promise.all([
-        paymentsResponse.json(),
-        paymentsCountResponse.json()
+        fetchPayments(),
+        fetchPaymentsCount(paymentsCountUrl)
       ])
 
       return { data: payments, totalCount }
@@ -478,15 +502,6 @@ export default function Payments ({ user, userId, organization }: PaybuttonsProp
     setSelectedTransactionYears([])
     setStartDate('')
     setEndDate('')
-  }
-
-  if (pageLoading) {
-    return (
-      <>
-        <TopBar title="Payments" user={user?.stUser?.email} />
-        <Loading />
-      </>
-    )
   }
 
   return (

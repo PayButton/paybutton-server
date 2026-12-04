@@ -23,6 +23,8 @@ model Address {
   paybuttons         AddressesOnButtons[]
   transactions       Transaction[]
   clientPayments     ClientPayment[]
+  paymentSummaries   AddressPaymentSummary[]
+  paymentSummaryState AddressPaymentSummaryState?
 
   @@index([networkId], map: "Address_networkId_fkey")
 }
@@ -86,7 +88,7 @@ model Transaction {
 
   @@unique([hash, addressId], name: "Transaction_hash_addressId_unique_constraint")
   @@index([addressId, timestamp], map: "Transaction_addressId_timestamp_idx")
-  @@index([addressId, isPayment])
+  @@index([addressId, isPayment, timestamp])
 }
 
 model TransactionInput {
@@ -198,6 +200,7 @@ model UserProfile {
 
   emailCredits Int  @default(5)
   postCredits Int  @default(5)
+  triggerCreditsResetAt DateTime?
   }
 
 model PaybuttonTrigger {
@@ -305,4 +308,37 @@ model ClientPayment {
   address              Address   @relation(fields: [addressString], references: [address])
   createdAt            DateTime               @default(now())
   updatedAt            DateTime               @updatedAt
+}
+
+// An address's payments (incoming txs linked to a USD and a CAD price),
+// pre-aggregated so dashboards don't read the address's whole tx history.
+// One row per 15-minute bucket and pair of prices its payments are linked to:
+// fiat totals are amount * the price's current value, computed when read.
+// Derived from Transaction and PricesOnTransactions; see paymentSummaryService.
+model AddressPaymentSummary {
+  addressId    String
+  bucketStart  Int
+  usdPriceId   Int
+  cadPriceId   Int
+  paymentCount Int
+  amount       Decimal @db.Decimal(36, 8)
+  lastPayment  Int
+  address      Address @relation(fields: [addressId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@id([addressId, bucketStart, usdPriceId, cadPriceId])
+}
+
+model AddressPaymentSummaryState {
+  addressId     String    @id
+  // Bumped by every write to the address's summary rows; holding this row's
+  // lock is what makes those writes run one at a time.
+  lockVersion   Int       @default(0)
+  // Bumped whenever the summary is marked stale, so a rebuild running at that
+  // moment doesn't mark it as built.
+  invalidations Int       @default(0)
+  // When the address's whole history was last summarized; null while stale.
+  builtAt       DateTime?
+  address       Address   @relation(fields: [addressId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([builtAt])
 }

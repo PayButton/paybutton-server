@@ -8,6 +8,7 @@ import XIcon from 'assets/x-icon.png'
 import CopyIcon from 'assets/copy-black.png'
 
 import TableContainerGetter, { DataGetterReturn } from '../TableContainer/TableContainerGetter'
+import SyncingIndicator from '../SyncingIndicator'
 import { compareNumericString, formatAddressWithEllipsis } from 'utils/index'
 import moment from 'moment-timezone'
 import { XEC_TX_EXPLORER_URL, BCH_TX_EXPLORER_URL } from 'constants/index'
@@ -24,14 +25,15 @@ interface IProps {
 
 function fetchTransactionsByPaybuttonId (paybuttonId: string): (page: number, pageSize: number, orderBy: string, orderDesc: boolean) => Promise<DataGetterReturn> {
   return async (page: number, pageSize: number, orderBy: string, orderDesc: boolean) => {
-    const response = await fetch(`/api/paybutton/transactions/${paybuttonId}?page=${page}&pageSize=${pageSize}&orderBy=${orderBy}&orderDesc=${String(orderDesc)}`, {
-      headers: {
-        Timezone: moment.tz.guess()
-      }
-    })
-    const responseCount = await fetch(`/api/paybutton/transactions/count/${paybuttonId}`)
-    const transactions = await response.json()
-    const count = await responseCount.json()
+    const [transactions, count] = await Promise.all([
+      fetch(`/api/paybutton/transactions/${paybuttonId}?page=${page}&pageSize=${pageSize}&orderBy=${orderBy}&orderDesc=${String(orderDesc)}`, {
+        headers: {
+          Timezone: moment.tz.guess()
+        }
+      }).then(async response => await response.json()),
+      fetch(`/api/paybutton/transactions/count/${paybuttonId}`)
+        .then(async responseCount => await responseCount.json())
+    ])
     return {
       data: transactions.transactions,
       totalCount: count
@@ -40,7 +42,10 @@ function fetchTransactionsByPaybuttonId (paybuttonId: string): (page: number, pa
 }
 
 export default ({ paybuttonId, addressSyncing, tableRefreshCount, timezone = moment.tz.guess() }: IProps): JSX.Element => {
-  const [localRefreshCount] = useState(tableRefreshCount)
+  const [localRefreshCount, setLocalRefreshCount] = useState(tableRefreshCount)
+  const syncingCount = Object.values(addressSyncing).filter(v => v).length
+  const isSyncing = syncingCount > 0
+  const wasSyncingRef = useRef(isSyncing)
   const [copiedRowId, setCopiedRowId] = useState('')
   const copyTimeoutRef = useRef<NodeJS.Timeout | null>(null)
 
@@ -59,6 +64,15 @@ export default ({ paybuttonId, addressSyncing, tableRefreshCount, timezone = mom
       console.error('Copy failed:', error)
     }
   }, [])
+
+  // Once the addresses finish syncing, reload the table so it shows the
+  // transactions that were pulled in meanwhile.
+  useEffect(() => {
+    if (wasSyncingRef.current && !isSyncing) {
+      setLocalRefreshCount(c => c + 1)
+    }
+    wasSyncingRef.current = isSyncing
+  }, [isSyncing])
 
   useEffect(() => {
     return () => {
@@ -162,7 +176,13 @@ export default ({ paybuttonId, addressSyncing, tableRefreshCount, timezone = mom
   )
   return (
     <div className={style.transactionsTable}>
-      <TableContainerGetter columns={columns} dataGetter={fetchTransactionsByPaybuttonId(paybuttonId)} tableRefreshCount={localRefreshCount} emptyMessage={'No transactions.'}/>
+      {isSyncing && (
+        <SyncingIndicator
+          variant='notice'
+          text={`Syncing transactions for ${syncingCount} address${syncingCount > 1 ? 'es' : ''}. Some transactions may not be shown yet.`}
+        />
+      )}
+      <TableContainerGetter columns={columns} dataGetter={fetchTransactionsByPaybuttonId(paybuttonId)} tableRefreshCount={localRefreshCount} emptyMessage={isSyncing ? 'Syncing transactions...' : 'No transactions.'}/>
     </div>
   )
 }

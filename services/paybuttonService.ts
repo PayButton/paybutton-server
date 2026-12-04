@@ -12,6 +12,7 @@ export interface UpdatePaybuttonInput {
   description?: string
   userId: string
   prefixedAddressList?: string[]
+  walletId?: string
 }
 
 export interface CreatePaybuttonInput {
@@ -157,7 +158,6 @@ export async function createPaybutton (values: CreatePaybuttonInput): Promise<Cr
   // This has to be done before, or the connection
   // on relation tables to these addresses will fail
   const addressIdList: string[] = []
-  const updatedAddressStringList: string[] = []
   const createdAddresses: addressService.AddressWithTransactions[] = []
 
   // Prevent IFP addresses from being created
@@ -169,14 +169,12 @@ export async function createPaybutton (values: CreatePaybuttonInput): Promise<Cr
     values.prefixedAddressList.map(async (address) => {
       const upsertedAddress = await addressService.upsertAddress(address, prisma)
       addressIdList.push(upsertedAddress.id)
-      if (upsertedAddress.createdAt.getTime() !== upsertedAddress.updatedAt.getTime()) {
-        updatedAddressStringList.push(upsertedAddress.address)
-      } else {
+      if (upsertedAddress.createdAt.getTime() === upsertedAddress.updatedAt.getTime()) {
         createdAddresses.push(upsertedAddress)
       }
     })
   )
-  return await prisma.$transaction(async (prisma) => {
+  const result = await prisma.$transaction(async (prisma) => {
     // Creates or updates the `addressesOnUserProfile` objects
     await updateAddressUserConnectors({
       userId: values.userId,
@@ -209,16 +207,21 @@ export async function createPaybutton (values: CreatePaybuttonInput): Promise<Cr
       },
       include: includeAddresses
     })
-    await CacheSet.paybuttonCreation({
-      addressStringList: updatedAddressStringList,
-      paybutton: pb,
-      userId: values.userId
-    })
     return {
       paybutton: pb,
       createdAddresses: createdAddresses.map(addrObj => addrObj.address)
     }
   })
+  // Once committed: a dashboard built before that wouldn't have the button,
+  // and would be cached again after an earlier clear.
+  try {
+    await CacheSet.paybuttonCreation({ userId: values.userId })
+  } catch (err: any) {
+    // The button exists; failing here would stop the caller from syncing and
+    // subscribing its addresses. The cached dashboard expires by itself.
+    console.error(`[CACHE] Failed to clear the dashboard cache of user ${values.userId} after creating a paybutton: ${String(err?.message ?? err)}`)
+  }
+  return result
 }
 
 export async function deletePaybutton (values: DeletePaybuttonInput): Promise<PaybuttonWithAddresses> {
@@ -243,11 +246,7 @@ export async function deletePaybutton (values: DeletePaybuttonInput): Promise<Pa
       include: includeAddresses
     })
   })
-  await CacheSet.paybuttonDeletion({
-    addressStringList: addressIdListToRemove,
-    paybutton: deleted,
-    userId: values.userId
-  })
+  await CacheSet.paybuttonDeletion({ userId: values.userId })
   return deleted
 }
 
@@ -301,6 +300,17 @@ interface UpdatePaybuttonReturn {
 }
 
 export async function updatePaybutton (params: UpdatePaybuttonInput): Promise<UpdatePaybuttonReturn> {
+  const existingPaybutton = await prisma.paybutton.findUnique({
+    where: { id: params.paybuttonId },
+    select: { providerUserId: true }
+  })
+  if (existingPaybutton === null) {
+    throw new Error(RESPONSE_MESSAGES.NO_BUTTON_FOUND_404.message)
+  }
+  if (existingPaybutton.providerUserId !== params.userId) {
+    throw new Error(RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400.message)
+  }
+
   const updateData: Prisma.PaybuttonUpdateInput = {}
   // Keep name, url and description if none was sent
   if (params.name !== undefined && params.name !== '') {
@@ -318,6 +328,20 @@ export async function updatePaybutton (params: UpdatePaybuttonInput): Promise<Up
     params.prefixedAddressList.forEach(address => {
       if (BLOCKED_ADDRESSES.includes(address)) { throw new Error(RESPONSE_MESSAGES.IFP_ADDRESS_NOT_SUPPORTED_400.message) }
     })
+  }
+
+  // The wallet, if sent, must exist and belong to the user
+  if (params.walletId !== undefined) {
+    const wallet = await prisma.wallet.findUnique({
+      where: { id: params.walletId },
+      select: { providerUserId: true }
+    })
+    if (wallet === null) {
+      throw new Error(RESPONSE_MESSAGES.NO_WALLET_FOUND_404.message)
+    }
+    if (wallet.providerUserId !== params.userId) {
+      throw new Error(RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400.message)
+    }
   }
 
   // List with paybuttons addresses ids, before updating
@@ -372,11 +396,24 @@ export async function updatePaybutton (params: UpdatePaybuttonInput): Promise<Up
     userId: params.userId,
     addressIdListToAdd,
     addressIdListToRemove,
-    paybuttonIdToIgnore: params.paybuttonId
+    paybuttonIdToIgnore: params.paybuttonId,
+    walletId: params.walletId
   })
 
+  // Wallets are set per address, so moving the button to a wallet moves
+  // all of its addresses (including ones it shares with other buttons).
+  if (params.walletId !== undefined && paybuttonNewAddressesIds.length > 0) {
+    await prisma.addressesOnUserProfiles.updateMany({
+      where: {
+        userId: params.userId,
+        addressId: { in: paybuttonNewAddressesIds }
+      },
+      data: { walletId: params.walletId }
+    })
+  }
+
   // Get new addresses (for this button) that already exist in some
-  // other button. This will be important to update the cache.
+  // other button, to tell them apart from the ones created just now.
   const addressesThatAlreadyExistedStringList = (await prisma.address.findMany({
     where: {
       paybuttons: {
@@ -394,11 +431,7 @@ export async function updatePaybutton (params: UpdatePaybuttonInput): Promise<Up
       address: true
     }
   })).map(obj => obj.address)
-  await CacheSet.paybuttonUpdate({
-    addressStringList: addressesThatAlreadyExistedStringList,
-    paybutton,
-    userId: params.userId
-  })
+  await CacheSet.paybuttonUpdate({ userId: params.userId })
   return {
     paybutton,
     createdAddresses: paybuttonNewAddresses
