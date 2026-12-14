@@ -205,29 +205,32 @@ model UserProfile {
   }
 
 model PaybuttonTrigger {
-  id             String                    @id @default(dbgenerated("(uuid())"))
-  paybuttonId    String
-  createdAt      DateTime                  @default(now())
-  updatedAt      DateTime                  @updatedAt
-  postData       String               @db.LongText
-  postURL        String               @db.VarChar(255)
-  logs           TriggerLog[]
-  emails         String               @db.Text @default("")
-  isEmailTrigger Boolean               @default(false)
-  deletedAt      DateTime?
+  id                   String            @id @default(dbgenerated("(uuid())"))
+  paybuttonId          String
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+  postData             String            @db.LongText
+  postURL              String            @db.VarChar(255)
+  logs                 TriggerLog[]
+  emails               String            @db.Text @default("")
+  isEmailTrigger       Boolean           @default(false)
+  deletedAt            DateTime?
+  outOfCreditsLoggedAt DateTime?
 
-  paybutton      Paybutton @relation(fields: [paybuttonId], references: [id], onDelete: Cascade)
+  paybutton            Paybutton         @relation(fields: [paybuttonId], references: [id], onDelete: Cascade)
 }
 
 model TriggerLog {
-  id        Int       @id @default(autoincrement())
-  triggerId String?
-  trigger   PaybuttonTrigger? @relation(fields: [triggerId], references: [id], onDelete: SetNull)
-  createdAt      DateTime                  @default(now())
-  updatedAt      DateTime                  @updatedAt
-  isError   Boolean
-  actionType   String
-  data       String               @db.LongText
+  id         Int               @id @default(autoincrement())
+  triggerId  String?
+  trigger    PaybuttonTrigger? @relation(fields: [triggerId], references: [id], onDelete: SetNull)
+  createdAt  DateTime          @default(now())
+  updatedAt  DateTime          @updatedAt
+  isError    Boolean
+  actionType String
+  data       String            @db.LongText
+
+  @@index([triggerId, actionType, createdAt])
 }
 
 model SideshiftShift {

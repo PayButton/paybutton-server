@@ -131,7 +131,9 @@ beforeEach((): void => {
   jest.clearAllMocks()
   prisma.paybuttonTrigger.findMany = prismaMock.paybuttonTrigger.findMany
   prisma.paybuttonTrigger.update = prismaMock.paybuttonTrigger.update
+  prisma.paybuttonTrigger.updateMany = prismaMock.paybuttonTrigger.updateMany
   prisma.paybuttonTrigger.create = prismaMock.paybuttonTrigger.create
+  prismaMock.paybuttonTrigger.updateMany.mockResolvedValue({ count: 0 } as any)
   prisma.triggerLog.createMany = prismaMock.triggerLog.createMany
   prisma.triggerLog.create = prismaMock.triggerLog.create
   prisma.triggerLog.count = prismaMock.triggerLog.count
@@ -865,5 +867,201 @@ describe('fetchTriggerLogsForPaybutton edges', () => {
     await expect(fetchTriggerLogsForPaybutton({
       paybuttonId: 'pb6', page: 0, pageSize: 10, orderBy: 'createdAt', orderDesc: true, actionType: 'PostData'
     })).rejects.toThrow('DB error')
+  })
+})
+
+// ------------------------------
+// Out-of-credits log deduplication
+// ------------------------------
+describe('out-of-credits log deduplication', () => {
+  const mockedFetchPrices = fetchPricesForNetworkAndTimestamp as jest.MockedFunction<typeof fetchPricesForNetworkAndTimestamp>
+  const todayStart = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate()))
+  const afterTodayStart = new Date(todayStart.getTime() + 60_000)
+  const laterToday = new Date(todayStart.getTime() + 120_000)
+  const yesterday = new Date(todayStart.getTime() - 60_000)
+
+  const mkTx = (h: string, withPrices = true): any => ({
+    hash: h,
+    amount: new Prisma.Decimal(1),
+    paymentId: '',
+    confirmed: true,
+    message: '',
+    timestamp: 1700000000,
+    address: primaryAddr,
+    rawMessage: '',
+    inputAddresses: [],
+    outputAddresses: [{ address: primaryAddr, amount: new Prisma.Decimal(1) }],
+    prices: withPrices
+      ? [
+          { price: { value: new Prisma.Decimal('0.5'), quoteId: 1 } },
+          { price: { value: new Prisma.Decimal('0.6'), quoteId: 2 } }
+        ]
+      : []
+  })
+
+  const allOocLogs = (): any[] =>
+    prismaMock.triggerLog.createMany.mock.calls
+      .flatMap((c: any[]) => c[0].data as any[])
+      .filter((l: any) => {
+        try {
+          const d = JSON.parse(l.data)
+          return d.errorName === 'USER_OUT_OF_POST_CREDITS' || d.errorName === 'USER_OUT_OF_EMAIL_CREDITS'
+        } catch { return false }
+      })
+
+  beforeEach((): void => {
+    ;(Mail.getMailerTransporter as jest.Mock).mockReturnValue({
+      sendMail: jest.fn(async () => ({ accepted: ['to@x.com'], response: '250 OK' }))
+    })
+    mockedAxios.post.mockResolvedValue({ status: 200, data: 'ok' })
+    mockedParse.mockImplementation((args: { postData: string }) =>
+      JSON.parse(args.postData.replace('<address>', '"' + primaryAddr + '"'))
+    )
+    prismaMock.triggerLog.createMany.mockResolvedValue({ count: 0 } as any)
+    prismaMock.userProfile.update.mockResolvedValue({} as any)
+    prismaMock.userProfile.updateMany.mockResolvedValue({ count: 0 } as any)
+  })
+
+  it('logs out-of-credits only once per trigger across multiple txs when starting at 0 credits', async () => {
+    const uZero = makeUser({ id: 'uZero', emailCredits: 0, postCredits: 0, triggerCreditsResetAt: afterTodayStart })
+    const trigPost = {
+      id: 't-post-zero',
+      isEmailTrigger: false,
+      deletedAt: null,
+      outOfCreditsLoggedAt: null,
+      postURL: 'https://p/zero',
+      postData: '{"address": <address>}',
+      paybutton: { name: 'PB', providerUserId: 'uZero', user: uZero, addresses: [{ address: { address: primaryAddr } }] }
+    }
+    const trigMail = {
+      id: 't-mail-zero',
+      isEmailTrigger: true,
+      deletedAt: null,
+      outOfCreditsLoggedAt: null,
+      emails: 'to@x.com',
+      paybutton: { name: 'PB', providerUserId: 'uZero', user: uZero, addresses: [{ address: { address: primaryAddr } }] }
+    }
+
+    prismaMock.userProfile.findMany.mockResolvedValue([uZero])
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([trigPost, trigMail] as any)
+
+    await executeTriggersBatch([
+      { address: primaryAddr, txs: [mkTx('h1'), mkTx('h2'), mkTx('h3')] }
+    ] as any, 1)
+
+    expect(mockedAxios.post).not.toHaveBeenCalled()
+    const ooc = allOocLogs()
+    expect(ooc).toHaveLength(2)
+    expect(ooc.map(l => String(l.triggerId)).sort((a, b) => a.localeCompare(b))).toEqual(['t-mail-zero', 't-post-zero'])
+    expect(prismaMock.paybuttonTrigger.updateMany).toHaveBeenCalledWith({
+      where: { id: { in: expect.arrayContaining(['t-post-zero', 't-mail-zero']) } },
+      data: { outOfCreditsLoggedAt: expect.any(Date) }
+    })
+  })
+
+  it('skips logging and price resolution when trigger already logged out-of-credits in the current period', async () => {
+    const uZero = makeUser({ id: 'uZero', emailCredits: 0, postCredits: 0, triggerCreditsResetAt: afterTodayStart })
+    const trigPostWithValue = {
+      id: 't-post-already',
+      isEmailTrigger: false,
+      deletedAt: null,
+      outOfCreditsLoggedAt: laterToday,
+      postURL: 'https://p/zero',
+      postData: '{"value": <value>}',
+      paybutton: { name: 'PB', providerUserId: 'uZero', user: uZero, addresses: [{ address: { address: primaryAddr } }] }
+    }
+
+    prismaMock.userProfile.findMany.mockResolvedValue([uZero])
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([trigPostWithValue] as any)
+
+    await executeTriggersBatch([
+      { address: primaryAddr, txs: [mkTx('h1', false), mkTx('h2', false)] }
+    ] as any, 1)
+
+    expect(mockedFetchPrices).not.toHaveBeenCalled()
+    expect(mockedAxios.post).not.toHaveBeenCalled()
+    expect(prismaMock.triggerLog.createMany).not.toHaveBeenCalled()
+    expect(prismaMock.paybuttonTrigger.updateMany).not.toHaveBeenCalled()
+  })
+
+  it('logs again once after credits reset on a new period', async () => {
+    const uZero = makeUser({ id: 'uZero', emailCredits: 0, postCredits: 0, triggerCreditsResetAt: afterTodayStart })
+    const trigPostYesterday = {
+      id: 't-post-yesterday',
+      isEmailTrigger: false,
+      deletedAt: null,
+      outOfCreditsLoggedAt: yesterday,
+      postURL: 'https://p/zero',
+      postData: '{"address": <address>}',
+      paybutton: { name: 'PB', providerUserId: 'uZero', user: uZero, addresses: [{ address: { address: primaryAddr } }] }
+    }
+
+    prismaMock.userProfile.findMany.mockResolvedValue([uZero])
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([trigPostYesterday] as any)
+
+    await executeTriggersBatch([
+      { address: primaryAddr, txs: [mkTx('h1'), mkTx('h2')] }
+    ] as any, 1)
+
+    const ooc = allOocLogs()
+    expect(ooc).toHaveLength(1)
+    expect(ooc[0].triggerId).toBe('t-post-yesterday')
+    expect(prismaMock.paybuttonTrigger.updateMany).toHaveBeenCalledTimes(1)
+  })
+
+  it('logs out-of-credits only once per trigger when exhausting credits mid-batch', async () => {
+    const uOne = makeUser({ id: 'uOne', emailCredits: 0, postCredits: 1, triggerCreditsResetAt: afterTodayStart })
+    const trigPost = {
+      id: 't-post-mid',
+      isEmailTrigger: false,
+      deletedAt: null,
+      outOfCreditsLoggedAt: null,
+      postURL: 'https://p/mid',
+      postData: '{"address": <address>}',
+      paybutton: { name: 'PB', providerUserId: 'uOne', user: uOne, addresses: [{ address: { address: primaryAddr } }] }
+    }
+
+    prismaMock.userProfile.findMany.mockResolvedValue([uOne])
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([trigPost] as any)
+
+    await executeTriggersBatch([
+      { address: primaryAddr, txs: [mkTx('h1'), mkTx('h2'), mkTx('h3'), mkTx('h4')] }
+    ] as any, 1)
+
+    expect(mockedAxios.post).toHaveBeenCalledTimes(1)
+    const ooc = allOocLogs()
+    expect(ooc).toHaveLength(1)
+    expect(ooc[0].triggerId).toBe('t-post-mid')
+    expect(prismaMock.paybuttonTrigger.updateMany).toHaveBeenCalledWith({
+      where: { id: { in: ['t-post-mid'] } },
+      data: { outOfCreditsLoggedAt: expect.any(Date) }
+    })
+  })
+
+  it('continues credit decrements if updating outOfCreditsLoggedAt fails', async () => {
+    const uOne = makeUser({ id: 'uOne', emailCredits: 0, postCredits: 1, triggerCreditsResetAt: afterTodayStart })
+    const trigPost = {
+      id: 't-post-err',
+      isEmailTrigger: false,
+      deletedAt: null,
+      outOfCreditsLoggedAt: null,
+      postURL: 'https://p/err',
+      postData: '{"address": <address>}',
+      paybutton: { name: 'PB', providerUserId: 'uOne', user: uOne, addresses: [{ address: { address: primaryAddr } }] }
+    }
+
+    prismaMock.userProfile.findMany.mockResolvedValue([uOne])
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([trigPost] as any)
+    prismaMock.paybuttonTrigger.updateMany.mockRejectedValueOnce(new Error('update failed'))
+
+    await executeTriggersBatch([
+      { address: primaryAddr, txs: [mkTx('h1'), mkTx('h2')] }
+    ] as any, 1)
+
+    expect(prismaMock.triggerLog.createMany).toHaveBeenCalled()
+    expect(prismaMock.userProfile.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'uOne' },
+      data: { postCredits: { decrement: 1 } }
+    }))
   })
 })
