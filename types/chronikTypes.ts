@@ -34,6 +34,8 @@ export interface TransactionDetails {
   }
 }
 
+export type UnconfirmedTxRecheckResult = 'confirmed' | 'orphaned' | 'unconfirmed'
+
 export interface SubbedAddressesLog {
   [k: string]: string[]
 }
