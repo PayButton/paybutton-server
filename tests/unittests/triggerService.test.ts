@@ -1044,10 +1044,14 @@ describe('post trigger retries', () => {
     expect(mockedEnqueue).not.toHaveBeenCalled()
   })
 
-  it('drops retries of deleted or changed triggers', async () => {
+  it('drops retries of deleted, disabled or changed triggers', async () => {
     prismaMock.paybuttonTrigger.findUnique.mockResolvedValueOnce({ ...trigPost, deletedAt: new Date() } as any)
     await retryTriggerPost(retryJob())
     prismaMock.paybuttonTrigger.findUnique.mockResolvedValueOnce({ ...trigPost, postURL: 'https://other.example.com' } as any)
+    await retryTriggerPost(retryJob())
+    prismaMock.paybuttonTrigger.findUnique.mockResolvedValueOnce({ ...trigPost, disabledAt: new Date() } as any)
+    await retryTriggerPost(retryJob())
+    prismaMock.paybuttonTrigger.findUnique.mockResolvedValueOnce({ ...trigPost, paybutton: { user: { triggersDisabledAt: new Date() } } } as any)
     await retryTriggerPost(retryJob())
     prismaMock.paybuttonTrigger.findUnique.mockResolvedValueOnce(null)
     await retryTriggerPost(retryJob())

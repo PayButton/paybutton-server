@@ -202,6 +202,8 @@ model UserProfile {
   emailCredits Int  @default(5)
   postCredits Int  @default(5)
   triggerCreditsResetAt DateTime?
+  // set by an admin to stop every trigger of the user, including new ones
+  triggersDisabledAt DateTime?
   }
 
 model PaybuttonTrigger {
@@ -217,6 +219,8 @@ model PaybuttonTrigger {
   deletedAt      DateTime?
   // start of the last credit period with an out-of-credits log, not the time of the log
   outOfCreditsLoggedAt DateTime?
+  // set by an admin; unlike a deleted trigger, its owner can't replace it
+  disabledAt     DateTime?
 
   paybutton      Paybutton @relation(fields: [paybuttonId], references: [id], onDelete: Cascade)
 }

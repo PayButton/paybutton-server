@@ -64,6 +64,12 @@ export default async (req: any, res: any): Promise<void> => {
         case RESPONSE_MESSAGES.INVALID_DATA_JSON_400.message:
           res.status(400).json(RESPONSE_MESSAGES.INVALID_DATA_JSON_400)
           break
+        case RESPONSE_MESSAGES.TRIGGER_DISABLED_403.message:
+          res.status(403).json(RESPONSE_MESSAGES.TRIGGER_DISABLED_403)
+          break
+        case RESPONSE_MESSAGES.USER_TRIGGERS_DISABLED_403.message:
+          res.status(403).json(RESPONSE_MESSAGES.USER_TRIGGERS_DISABLED_403)
+          break
         case RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400.message:
           res.status(400).json(RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400)
           break
@@ -84,6 +90,9 @@ export default async (req: any, res: any): Promise<void> => {
       switch (parsedErr.message) {
         case RESPONSE_MESSAGES.INVALID_RESOURCE_UPDATE_400.message:
           res.status(400).json(RESPONSE_MESSAGES.INVALID_RESOURCE_UPDATE_400)
+          break
+        case RESPONSE_MESSAGES.TRIGGER_DISABLED_403.message:
+          res.status(403).json(RESPONSE_MESSAGES.TRIGGER_DISABLED_403)
           break
         case RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400.message:
           res.status(400).json(RESPONSE_MESSAGES.RESOURCE_DOES_NOT_BELONG_TO_USER_400)

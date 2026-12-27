@@ -530,7 +530,8 @@ export const mockedUserProfile: UserProfile = {
   postCredits: 15,
   proUntil: null,
   csvRowCollapsing: false,
-  triggerCreditsResetAt: null
+  triggerCreditsResetAt: null,
+  triggersDisabledAt: null
 }
 
 export const mockedUserProfileWithPublicKey: UserProfile = {
@@ -547,7 +548,8 @@ export const mockedUserProfileWithPublicKey: UserProfile = {
   postCredits: 15,
   proUntil: null,
   csvRowCollapsing: false,
-  triggerCreditsResetAt: null
+  triggerCreditsResetAt: null,
+  triggersDisabledAt: null
 }
 
 export const mockedAddressesOnButtons: AddressesOnButtons[] = [
