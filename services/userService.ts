@@ -238,6 +238,7 @@ export interface UserTriggerCredits {
   id: string
   emailCredits: number
   postCredits: number
+  triggerCreditsResetAt: Date | null
 }
 
 /**
@@ -276,7 +277,7 @@ export async function refreshUsersTriggerCredits (userIds: string[], now: Date =
   })
   return await prisma.userProfile.findMany({
     where: { id: { in: ids } },
-    select: { id: true, emailCredits: true, postCredits: true }
+    select: { id: true, emailCredits: true, postCredits: true, triggerCreditsResetAt: true }
   })
 }
 

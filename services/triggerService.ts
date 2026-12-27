@@ -10,7 +10,7 @@ import { getTransactionValue } from './transactionService'
 import { AllPrices, QuoteValues, fetchNearestPricesForNetworkAndTimestamp, fetchPricesForNetworkAndTimestamp, flattenTimestamp } from './priceService'
 import { runAsyncInBatches, sortByAmountDesc } from 'utils/index'
 import { BlockedWebhookDestinationError, WebhookTimeoutError, postToWebhook } from 'utils/webhookRequest'
-import { UserTriggerCredits, refreshUsersTriggerCredits } from './userService'
+import { UserTriggerCredits, getTriggerCreditsDayStart, refreshUsersTriggerCredits } from './userService'
 import { TriggerPostRetryJobData, enqueueTriggerPostRetry } from 'jobs/triggerPostRetryQueue'
 import { randomBytes } from 'crypto'
 
@@ -631,7 +631,7 @@ async function persistLogsAndDecrements (
 
 interface TriggerTask {
   run: () => Promise<boolean> // resolves true if accepted
-  triggerId: string
+  trigger: TriggerWithPaybuttonAndUser
   actionType: 'PostData' | 'SendEmail'
 }
 
@@ -659,29 +659,71 @@ async function runTasksUpToCredits (
   return { accepted, attempted }
 }
 
-function appendOutOfCreditsLogs (
-  queue: TriggerTask[],
-  startIndex: number,
-  logs: Prisma.TriggerLogCreateManyInput[],
+// Start of the credit period a batch is working with: the last refill it
+// observed for the user, or the start of the day if there was none today.
+function getCreditPeriodStart (resetAt: Date | null | undefined, dayStart: Date): Date {
+  return resetAt != null && resetAt > dayStart ? resetAt : dayStart
+}
+
+function buildOutOfCreditsLog (
+  triggerId: string,
   triggerType: 'PostData' | 'SendEmail'
-): void {
+): Prisma.TriggerLogCreateManyInput {
   const msg =
     triggerType === 'PostData'
       ? RESPONSE_MESSAGES.USER_OUT_OF_POST_CREDITS_400.message
       : RESPONSE_MESSAGES.USER_OUT_OF_EMAIL_CREDITS_400.message
 
-  for (let i = startIndex; i < queue.length; i++) {
-    logs.push({
-      triggerId: queue[i].triggerId,
-      isError: true,
-      actionType: triggerType,
-      data: JSON.stringify({
-        errorName: triggerType === 'PostData' ? 'USER_OUT_OF_POST_CREDITS' : 'USER_OUT_OF_EMAIL_CREDITS',
-        errorMessage: msg,
-        errorStack: ''
-      })
+  return {
+    triggerId,
+    isError: true,
+    actionType: triggerType,
+    data: JSON.stringify({
+      errorName: triggerType === 'PostData' ? 'USER_OUT_OF_POST_CREDITS' : 'USER_OUT_OF_EMAIL_CREDITS',
+      errorMessage: msg,
+      errorStack: ''
     })
   }
+}
+
+interface OutOfCreditsLog {
+  log: Prisma.TriggerLogCreateManyInput
+  periodStart: Date
+}
+
+/**
+ * Write at most one out-of-credits log per trigger per credit period.
+ * The conditional update claims the period: it locks the trigger row, so of
+ * several concurrent batches only one matches, and it never moves the marker
+ * back to an older period. The log is created in the same transaction, so the
+ * claim is released if the log can't be written.
+ * Returns how many logs were written.
+ */
+async function persistOutOfCreditsLogs (outOfCreditsLogs: Map<string, OutOfCreditsLog>): Promise<number> {
+  let written = 0
+  for (const [triggerId, { log, periodStart }] of outOfCreditsLogs) {
+    try {
+      const claimed = await prisma.$transaction(async (tx) => {
+        const { count } = await tx.paybuttonTrigger.updateMany({
+          where: {
+            id: triggerId,
+            OR: [
+              { outOfCreditsLoggedAt: null },
+              { outOfCreditsLoggedAt: { lt: periodStart } }
+            ]
+          },
+          data: { outOfCreditsLoggedAt: periodStart }
+        })
+        if (count === 0) return false
+        await tx.triggerLog.createMany({ data: [log] })
+        return true
+      })
+      if (claimed) written += 1
+    } catch (e: any) {
+      console.error(`[TRIGGER]: failed to log out-of-credits for trigger ${triggerId}: ${e?.message as string ?? e as string}`)
+    }
+  }
+  return written
 }
 
 export async function executeTriggersBatch (broadcasts: BroadcastTxData[], networkId: number): Promise<void> {
@@ -708,14 +750,29 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
 
   // Credits are a daily allowance: refill them if this is the first use of the
   // day, and read the current balances (not the ones loaded with the triggers).
+  const batchNow = new Date()
+  const dayStart = getTriggerCreditsDayStart(batchNow)
   const triggerUserIds = [...new Set(
     [...triggersByAddress.values()].flat().map(t => t.paybutton.user.id)
   )]
   const currentCredits = new Map<string, UserTriggerCredits>()
   try {
-    for (const c of await refreshUsersTriggerCredits(triggerUserIds)) currentCredits.set(c.id, c)
+    for (const c of await refreshUsersTriggerCredits(triggerUserIds, batchNow)) currentCredits.set(c.id, c)
   } catch (err: any) {
     console.error(`[TRIGGER ${currency}]: could not refresh trigger credits, using the loaded ones: ${err?.message as string}`)
+  }
+
+  const outOfCreditsLogs = new Map<string, OutOfCreditsLog>()
+  const addOutOfCreditsLog = (trigger: TriggerWithPaybuttonAndUser, actionType: TriggerTask['actionType']): void => {
+    if (outOfCreditsLogs.has(trigger.id)) return
+    const user = trigger.paybutton.user
+    const periodStart = getCreditPeriodStart(
+      currentCredits.get(user.id)?.triggerCreditsResetAt ?? user.triggerCreditsResetAt,
+      dayStart
+    )
+    // Skips the write in the common case; persistOutOfCreditsLogs rechecks it.
+    if (trigger.outOfCreditsLoggedAt != null && trigger.outOfCreditsLoggedAt >= periodStart) return
+    outOfCreditsLogs.set(trigger.id, { log: buildOutOfCreditsLog(trigger.id, actionType), periodStart })
   }
 
   // Build queues
@@ -726,11 +783,17 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
     const triggers = triggersByAddress.get(address) ?? []
     if (triggers.length === 0) continue
 
-    // Only post triggers that use <value> need prices; a missing price must not
-    // block email triggers or post triggers that don't send the value.
+    // Only post triggers that use <value> and still have credits need prices;
+    // a missing price must not block email triggers or post triggers that don't
+    // send the value.
     let values: QuoteValues | undefined
     let valuesError: any
-    if (triggers.some(t => !t.isEmailTrigger && t.postData.includes(VALUE_POST_VARIABLE))) {
+    const needsPrice = triggers.some(t => {
+      if (t.isEmailTrigger || !t.postData.includes(VALUE_POST_VARIABLE)) return false
+      const credits = currentCredits.get(t.paybutton.user.id)?.postCredits ?? t.paybutton.user.postCredits
+      return credits > 0
+    })
+    if (needsPrice) {
       try {
         values = await resolveTransactionValues(tx, networkId, pricesByDay)
       } catch (err: any) {
@@ -742,13 +805,23 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
     for (const trigger of triggers) {
       const user = trigger.paybutton.user
       if (trigger.isEmailTrigger) {
-        userEmailCredits[user.id] ??= currentCredits.get(user.id)?.emailCredits ?? user.emailCredits
+        const credits = currentCredits.get(user.id)?.emailCredits ?? user.emailCredits
+        if (credits <= 0) {
+          addOutOfCreditsLog(trigger, 'SendEmail')
+          continue
+        }
+        userEmailCredits[user.id] ??= credits
         ;(emailTaskQueueByUser[user.id] ??= []).push({
           run: makeEmailTask(trigger, tx, currency, logs),
-          triggerId: trigger.id,
+          trigger,
           actionType: 'SendEmail'
         })
       } else {
+        const credits = currentCredits.get(user.id)?.postCredits ?? user.postCredits
+        if (credits <= 0) {
+          addOutOfCreditsLog(trigger, 'PostData')
+          continue
+        }
         let valueStr = ''
         if (trigger.postData.includes(VALUE_POST_VARIABLE)) {
           if (values === undefined) {
@@ -768,10 +841,10 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
           }
           valueStr = values[SUPPORTED_QUOTES_FROM_ID[user.preferredCurrencyId]].toString()
         }
-        userPostCredits[user.id] ??= currentCredits.get(user.id)?.postCredits ?? user.postCredits
+        userPostCredits[user.id] ??= credits
         ;(postTaskQueueByUser[user.id] ??= []).push({
           run: makePostTask(trigger, tx, currency, valueStr, logs, address, postRetries),
-          triggerId: trigger.id,
+          trigger,
           actionType: 'PostData'
         })
       }
@@ -826,7 +899,7 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
         console.warn(`[TRIGGER ${currency}]: accepted (${result.accepted}) exceeded limit (${result.limit}) for user ${result.userId}`)
       }
       const queue = postTaskQueueByUser[result.userId]!
-      appendOutOfCreditsLogs(queue, result.attempted, logs, 'PostData')
+      for (const task of queue.slice(result.attempted)) addOutOfCreditsLog(task.trigger, 'PostData')
     }
   }
   for (const result of emailResults) {
@@ -836,7 +909,7 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
         console.warn(`[TRIGGER ${currency}]: accepted (${result.accepted}) exceeded limit (${result.limit}) for user ${result.userId}`)
       }
       const queue = emailTaskQueueByUser[result.userId]!
-      appendOutOfCreditsLogs(queue, result.attempted, logs, 'SendEmail')
+      for (const task of queue.slice(result.attempted)) addOutOfCreditsLog(task.trigger, 'SendEmail')
     }
   }
 
@@ -845,6 +918,7 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
   const emailsAttemptedByUser = Object.fromEntries(emailResults.map(r => [r.userId, r.attempted]))
 
   await persistLogsAndDecrements(logs, emailsAttemptedByUser, postsAttemptedByUser)
+  const outOfCreditsLogsWritten = await persistOutOfCreditsLogs(outOfCreditsLogs)
 
   if (postRetries.length > 0) {
     console.log(`[TRIGGER ${currency}]: scheduling retries for ${postRetries.length} failed post triggers`)
@@ -856,7 +930,7 @@ export async function executeTriggersBatch (broadcasts: BroadcastTxData[], netwo
   const chargedUsers = new Set([...Object.keys(postsAttemptedByUser), ...Object.keys(emailsAttemptedByUser)]).size
 
   console.log(
-    `[TRIGGER ${currency}]: finished batch — wrote ${logs.length} logs, ` +
+    `[TRIGGER ${currency}]: finished batch — wrote ${logs.length + outOfCreditsLogsWritten} logs, ` +
     `charged ${chargedUsers} users after executing ${totalPostsAttempted} post triggers ` +
     `and ${totalEmailsAttempted} email triggers`
   )

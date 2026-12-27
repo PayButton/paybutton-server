@@ -215,6 +215,8 @@ model PaybuttonTrigger {
   emails         String               @db.Text @default("")
   isEmailTrigger Boolean               @default(false)
   deletedAt      DateTime?
+  // start of the last credit period with an out-of-credits log, not the time of the log
+  outOfCreditsLoggedAt DateTime?
 
   paybutton      Paybutton @relation(fields: [paybuttonId], references: [id], onDelete: Cascade)
 }

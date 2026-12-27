@@ -170,13 +170,13 @@ describe('daily trigger credits', () => {
     const { refreshUsersTriggerCredits } = await import('services/userService')
     const { default: prismaClient } = await import('prisma-local/clientInstance')
     const updateMany = jest.fn(async () => ({ count: 1 }))
-    const findMany = jest.fn(async () => [{ id: 'u1', emailCredits: 5, postCredits: 3 }])
+    const findMany = jest.fn(async () => [{ id: 'u1', emailCredits: 5, postCredits: 3, triggerCreditsResetAt: now }])
     prismaClient.userProfile.updateMany = updateMany as any
     prismaClient.userProfile.findMany = findMany as any
 
     const result = await refreshUsersTriggerCredits(['u1', 'u1'], now)
 
-    expect(result).toEqual([{ id: 'u1', emailCredits: 5, postCredits: 3 }])
+    expect(result).toEqual([{ id: 'u1', emailCredits: 5, postCredits: 3, triggerCreditsResetAt: now }])
     expect(updateMany).toHaveBeenCalledTimes(2)
     const notRefilledToday = {
       id: { in: ['u1'] },
@@ -196,7 +196,7 @@ describe('daily trigger credits', () => {
     })
     expect(findMany).toHaveBeenCalledWith({
       where: { id: { in: ['u1'] } },
-      select: { id: true, emailCredits: true, postCredits: true }
+      select: { id: true, emailCredits: true, postCredits: true, triggerCreditsResetAt: true }
     })
   })
 
