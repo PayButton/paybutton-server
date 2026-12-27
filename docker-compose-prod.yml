@@ -7,8 +7,8 @@ services:
       - cache
     build: .
     ports:
-      - "3000:3000"
-      - "5000:5000"
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:5000:5000"
     volumes:
       - .:/home/node/src
       - ./logs:/home/node/.pm2/logs
@@ -21,8 +21,9 @@ services:
     image: registry.supertokens.io/supertokens/supertokens-mysql:10.0.0
     restart: always
     ports:
-      - 3567:3567
+      - "127.0.0.1:3567:3567"
     environment:
+      API_KEYS: ${SUPERTOKENS_API_KEY:?must be set in .env.local}
       MYSQL_CONNECTION_URI: "mysql://${SUPERTOKENS_DB_USER}:${SUPERTOKENS_DB_PASSWORD}@${MAIN_DB_HOST}:${MAIN_DB_PORT}/supertokens?useSsl=true&trustServerCertificate=true"
 
   cache:
@@ -30,7 +31,7 @@ services:
     image: redis:6.2-alpine
     restart: always
     ports:
-      - 6379:6379
+      - "127.0.0.1:6379:6379"
     volumes:
       - ./redis:/data/redis:z
       - ./scripts:/data/scripts

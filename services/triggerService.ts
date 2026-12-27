@@ -1,5 +1,4 @@
 import { PaybuttonTrigger, Prisma } from '@prisma/client'
-import axios from 'axios'
 import { RESPONSE_MESSAGES, NETWORK_TICKERS_FROM_ID, SUPPORTED_QUOTES_FROM_ID, TRIGGER_LOG_BATCH_SIZE, TRIGGER_POST_CONCURRENCY, TRIGGER_EMAIL_CONCURRENCY, N_OF_QUOTES, TRIGGER_PRICE_FALLBACK_MAX_DAYS, TRIGGER_POST_MAX_ATTEMPTS, TRIGGER_POST_RETRY_SCHEDULE_MS } from 'constants/index'
 import prisma from 'prisma-local/clientInstance'
 import { EMPTY_OP_RETURN, OpReturnData, parseTriggerPostData } from 'utils/validators'
@@ -10,6 +9,7 @@ import { MAIL_FROM, MAIL_HTML_REPLACER, MAIL_SUBJECT, getMailerTransporter } fro
 import { getTransactionValue } from './transactionService'
 import { AllPrices, QuoteValues, fetchNearestPricesForNetworkAndTimestamp, fetchPricesForNetworkAndTimestamp, flattenTimestamp } from './priceService'
 import { runAsyncInBatches, sortByAmountDesc } from 'utils/index'
+import { BlockedWebhookDestinationError, WebhookTimeoutError, postToWebhook } from 'utils/webhookRequest'
 import { UserTriggerCredits, refreshUsersTriggerCredits } from './userService'
 import { TriggerPostRetryJobData, enqueueTriggerPostRetry } from 'jobs/triggerPostRetryQueue'
 import { randomBytes } from 'crypto'
@@ -413,6 +413,9 @@ function buildPostParams (
 // error, timeout), or a response saying to try again later. Other 4xx responses
 // mean the request itself is wrong, so retrying it is pointless.
 export function isRetryablePostError (err: any): boolean {
+  // Checked first: axios marks errors thrown by the DNS lookup as its own
+  if (err instanceof BlockedWebhookDestinationError) return false
+  if (err instanceof WebhookTimeoutError) return true
   if (err?.isAxiosError !== true) return false
   const status: number | undefined = err.response?.status
   if (status === undefined) return true
@@ -463,19 +466,20 @@ export async function retryTriggerPost (retry: TriggerPostRetryJobData): Promise
   let isError = false
   let retryable = false
   try {
-    const resp = await axios.post(retry.postURL, retry.postedData, { timeout: config.triggerPOSTTimeout })
+    const resp = await postToWebhook(retry.postURL, retry.postedData, config.triggerPOSTTimeout)
     data = { postedData: retry.postedData as string, postedURL: retry.postURL, responseData: resp.data }
   } catch (err: any) {
     isError = true
     retryable = isRetryablePostError(err)
     data = postErrorLogData(err, retry.postedData, retry.postURL)
   }
-  await prisma.triggerLog.create({
-    data: { triggerId: retry.triggerId, isError, actionType: 'PostData', data: JSON.stringify(data), attempt: retry.attempt }
-  })
+  // Scheduled before logging, so failing to log doesn't cancel the remaining retries
   if (retryable) {
     await scheduleTriggerPostRetries([{ ...retry, attempt: retry.attempt + 1 }])
   }
+  await prisma.triggerLog.create({
+    data: { triggerId: retry.triggerId, isError, actionType: 'PostData', data: JSON.stringify(data), attempt: retry.attempt }
+  })
 }
 
 function makePostTask (
@@ -497,7 +501,7 @@ function makePostTask (
     try {
       const params = buildPostParams(trigger, tx, currency, valueStr, address)
       parsed = parseTriggerPostData({ userId: trigger.paybutton.user.id, postData: trigger.postData, postDataParameters: params })
-      const resp = await axios.post(trigger.postURL, parsed, { timeout: config.triggerPOSTTimeout })
+      const resp = await postToWebhook(trigger.postURL, parsed, config.triggerPOSTTimeout)
       // HTTP 2xx counts as accepted
       accepted = resp.status >= 200 && resp.status < 300
       data = { postedData: parsed, postedURL: trigger.postURL, responseData: resp.data }

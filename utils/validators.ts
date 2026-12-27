@@ -4,6 +4,7 @@ import config from '../config/index'
 import { type CreatePaybuttonInput, type UpdatePaybuttonInput } from '../services/paybuttonService'
 import { type CreateWalletInput, type UpdateWalletInput } from '../services/walletService'
 import { getAddressPrefix, parseWebsiteURL } from './index'
+import { isWebhookURLAllowed } from './webhookRequest'
 import xecaddr from 'xecaddrjs'
 import { CreatePaybuttonTriggerInput, PostDataParameters } from 'services/triggerService'
 import crypto from 'crypto'
@@ -311,8 +312,7 @@ export const parsePaybuttonTriggerPOSTRequest = function (params: PaybuttonTrigg
   let postURL: string | undefined
   if (params.postURL === undefined || params.postURL === '') { postURL = undefined } else {
     try {
-      const parsed = new URL(params.postURL)
-      if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error()
+      if (!isWebhookURLAllowed(params.postURL)) throw new Error()
       postURL = params.postURL
     } catch (_) {
       throw new Error(RESPONSE_MESSAGES.INVALID_URL_400.message)
