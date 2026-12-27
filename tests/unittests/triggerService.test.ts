@@ -133,7 +133,7 @@ beforeEach((): void => {
   prisma.paybuttonTrigger.update = prismaMock.paybuttonTrigger.update
   prisma.paybuttonTrigger.updateMany = prismaMock.paybuttonTrigger.updateMany
   prisma.paybuttonTrigger.create = prismaMock.paybuttonTrigger.create
-  prismaMock.paybuttonTrigger.updateMany.mockResolvedValue({ count: 0 } as any)
+  prismaMock.paybuttonTrigger.updateMany.mockResolvedValue({ count: 1 } as any)
   prisma.triggerLog.createMany = prismaMock.triggerLog.createMany
   prisma.triggerLog.create = prismaMock.triggerLog.create
   prisma.triggerLog.count = prismaMock.triggerLog.count
@@ -899,6 +899,14 @@ describe('out-of-credits log deduplication', () => {
       : []
   })
 
+  const claimCall = (triggerId: string, periodStart: Date): any => ({
+    where: {
+      id: triggerId,
+      OR: [{ outOfCreditsLoggedAt: null }, { outOfCreditsLoggedAt: { lt: periodStart } }]
+    },
+    data: { outOfCreditsLoggedAt: periodStart }
+  })
+
   const allOocLogs = (): any[] =>
     prismaMock.triggerLog.createMany.mock.calls
       .flatMap((c: any[]) => c[0].data as any[])
@@ -953,10 +961,9 @@ describe('out-of-credits log deduplication', () => {
     const ooc = allOocLogs()
     expect(ooc).toHaveLength(2)
     expect(ooc.map(l => String(l.triggerId)).sort((a, b) => a.localeCompare(b))).toEqual(['t-mail-zero', 't-post-zero'])
-    expect(prismaMock.paybuttonTrigger.updateMany).toHaveBeenCalledWith({
-      where: { id: { in: expect.arrayContaining(['t-post-zero', 't-mail-zero']) } },
-      data: { outOfCreditsLoggedAt: expect.any(Date) }
-    })
+    expect(prismaMock.paybuttonTrigger.updateMany).toHaveBeenCalledTimes(2)
+    expect(prismaMock.paybuttonTrigger.updateMany).toHaveBeenCalledWith(claimCall('t-post-zero', afterTodayStart))
+    expect(prismaMock.paybuttonTrigger.updateMany).toHaveBeenCalledWith(claimCall('t-mail-zero', afterTodayStart))
   })
 
   it('skips logging and price resolution when trigger already logged out-of-credits in the current period', async () => {
@@ -1032,10 +1039,7 @@ describe('out-of-credits log deduplication', () => {
     const ooc = allOocLogs()
     expect(ooc).toHaveLength(1)
     expect(ooc[0].triggerId).toBe('t-post-mid')
-    expect(prismaMock.paybuttonTrigger.updateMany).toHaveBeenCalledWith({
-      where: { id: { in: ['t-post-mid'] } },
-      data: { outOfCreditsLoggedAt: expect.any(Date) }
-    })
+    expect(prismaMock.paybuttonTrigger.updateMany).toHaveBeenCalledWith(claimCall('t-post-mid', afterTodayStart))
   })
 
   it('continues credit decrements if updating outOfCreditsLoggedAt fails', async () => {
@@ -1063,5 +1067,61 @@ describe('out-of-credits log deduplication', () => {
       where: { id: 'uOne' },
       data: { postCredits: { decrement: 1 } }
     }))
+  })
+
+  const mkZeroCreditTriggers = (ids: string[], triggerCreditsResetAt: Date): void => {
+    const uZero = makeUser({ id: 'uZero', emailCredits: 0, postCredits: 0, triggerCreditsResetAt })
+    prismaMock.userProfile.findMany.mockResolvedValue([uZero])
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue(ids.map(id => ({
+      id,
+      isEmailTrigger: false,
+      deletedAt: null,
+      outOfCreditsLoggedAt: null,
+      postURL: 'https://p/zero',
+      postData: '{"address": <address>}',
+      paybutton: { name: 'PB', providerUserId: 'uZero', user: uZero, addresses: [{ address: { address: primaryAddr } }] }
+    })) as any)
+  }
+
+  it('does not log if a concurrent batch already claimed the period', async () => {
+    mkZeroCreditTriggers(['t-claimed'], afterTodayStart)
+    prismaMock.paybuttonTrigger.updateMany.mockResolvedValueOnce({ count: 0 } as any)
+
+    await executeTriggersBatch([{ address: primaryAddr, txs: [mkTx('h1')] }] as any, 1)
+
+    expect(prismaMock.paybuttonTrigger.updateMany).toHaveBeenCalledTimes(1)
+    expect(allOocLogs()).toHaveLength(0)
+  })
+
+  it('marks the observed refill, even if it happened after the batch started', async () => {
+    const refilledLater = new Date(Date.now() + 60_000)
+    mkZeroCreditTriggers(['t-late'], refilledLater)
+
+    await executeTriggersBatch([{ address: primaryAddr, txs: [mkTx('h1')] }] as any, 1)
+
+    expect(prismaMock.paybuttonTrigger.updateMany).toHaveBeenCalledWith(claimCall('t-late', refilledLater))
+  })
+
+  it('claims and logs in one transaction, isolating failures per trigger', async () => {
+    mkZeroCreditTriggers(['t-fail', 't-ok'], afterTodayStart)
+    const failure = new Error('insert failed')
+    prismaMock.triggerLog.createMany.mockRejectedValueOnce(failure)
+    const txResults: unknown[] = []
+    prismaMock.$transaction.mockImplementation((async (fn: (tx: typeof prisma) => Promise<unknown>) => {
+      try {
+        const res = await fn(prisma)
+        txResults.push(res)
+        return res
+      } catch (e) {
+        txResults.push(e)
+        throw e
+      }
+    }) as any)
+
+    await executeTriggersBatch([{ address: primaryAddr, txs: [mkTx('h1')] }] as any, 1)
+
+    // the error reaches the transaction, so the claim is rolled back with the log
+    expect(txResults).toEqual([failure, true])
+    expect(allOocLogs().map(l => l.triggerId)).toEqual(['t-fail', 't-ok'])
   })
 })
