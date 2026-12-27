@@ -15,7 +15,10 @@ export default function RegisteredUsers ({ users }: IProps): JSX.Element {
     {
       Header: 'Registered',
       accessor: 'registered',
-      Cell: ({ cell }: CellProps<UserWithSupertokens>) => <span>{cell.value}</span>
+      sortType: 'basic',
+      Cell: ({ cell }: CellProps<UserWithSupertokens>) => (
+        <span>{cell.value === null ? 'NO ST USER FOUND' : moment(cell.value).fromNow()}</span>
+      )
     },
     {
       Header: 'Email',
@@ -43,7 +46,8 @@ export default function RegisteredUsers ({ users }: IProps): JSX.Element {
   console.log({ users })
   const data = users.map(user => ({
     id: (user.stUser?.id === undefined || user.stUser?.id === '') ? user.userProfile?.id : user.stUser?.id,
-    registered: (user.stUser != null) ? moment(user.stUser.timeJoined).fromNow() : 'NO ST USER FOUND',
+    // Keep the raw timestamp so that sorting is chronological; it's only formatted for display.
+    registered: user.stUser?.timeJoined ?? null,
     email: (user.stUser?.email === undefined || user.stUser?.email === '') ? user.userProfile?.id : user.stUser?.email,
     isAdmin: user.userProfile?.isAdmin
   }))
