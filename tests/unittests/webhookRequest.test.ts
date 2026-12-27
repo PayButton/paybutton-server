@@ -1,5 +1,6 @@
 import dns from 'dns'
 import http from 'http'
+import { isRetryablePostError } from 'services/triggerService'
 import { AddressInfo } from 'net'
 import {
   BlockedWebhookDestinationError,
@@ -103,5 +104,16 @@ describe('postToWebhook', () => {
     const lookupSpy = jest.spyOn(dns, 'lookup').mockImplementation((() => {}) as any)
     await expect(postToWebhook('http://example.com', {}, 50)).rejects.toThrow('timeout of 50ms exceeded')
     expect(lookupSpy).toHaveBeenCalled()
+  })
+
+  // Uses the real axios, which modifies the errors it rejects with
+  it('timeouts can be retried, blocked destinations cannot', async () => {
+    mockResolvedAddresses([{ address: '127.0.0.1', family: 4 }])
+    const blocked = await postToWebhook(`http://example.com:${port}`, {}, 1000).catch(err => err)
+    expect(isRetryablePostError(blocked)).toBe(false)
+
+    jest.spyOn(dns, 'lookup').mockImplementation((() => {}) as any)
+    const timedOut = await postToWebhook('http://example.com', {}, 50).catch(err => err)
+    expect(isRetryablePostError(timedOut)).toBe(true)
   })
 })
