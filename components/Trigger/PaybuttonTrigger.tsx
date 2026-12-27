@@ -5,8 +5,9 @@ import { useForm } from 'react-hook-form'
 import axios from 'axios'
 import type { PaybuttonTrigger, UserProfile } from '@prisma/client' // type-only import
 import TriggerLogs from './TriggerLogs'
-import { getUserTriggerCreditsUsage } from 'services/userService'
+import { canUserCreateTriggers, getUserTriggerCreditsUsage } from 'services/userService'
 import { TriggerLogActionType } from 'services/triggerService'
+import { RESPONSE_MESSAGES } from 'constants/index'
 
 interface IProps {
   paybuttonId: string
@@ -56,6 +57,8 @@ export default function PaybuttonTriggerComponent ({ paybuttonId, userProfile }:
     setValue: setValueEmailTrigger,
     watch: watchEmailTrigger
   } = useForm<PaybuttonTriggerPOSTParameters>()
+
+  const canCreate = canUserCreateTriggers(userProfile)
 
   const [initialStateURL, setInitialStateURL] = useState<string>()
   const [initialStateData, setInitialStateData] = useState<string>()
@@ -190,6 +193,7 @@ export default function PaybuttonTriggerComponent ({ paybuttonId, userProfile }:
     <div>
       <div>
         <h4>When a Payment is Received...</h4>
+        {!canCreate && <p>{RESPONSE_MESSAGES.NEW_ACCOUNT_TRIGGERS_403.message}</p>}
         <div className={style.trigger_ctn}>
           <div className={style.form_ctn}>
             <div className={style.trigger_header}>
@@ -262,7 +266,7 @@ export default function PaybuttonTriggerComponent ({ paybuttonId, userProfile }:
                     Delete
                   </button>
                 )}
-                <button disabled={disablePosterSubmit} type="submit" className="button_main">
+                <button disabled={disablePosterSubmit || (!canCreate && currentPosterTriggerId === undefined)} type="submit" className="button_main">
                   {currentPosterTriggerId === undefined ? 'Create Send Request' : 'Update Send Request'}
                 </button>
               </div>
@@ -303,7 +307,7 @@ export default function PaybuttonTriggerComponent ({ paybuttonId, userProfile }:
                     Delete
                   </button>
                 )}
-                <button disabled={disableEmailSubmit} type="submit" className="button_main">
+                <button disabled={disableEmailSubmit || (!canCreate && currentEmailTriggerId === undefined)} type="submit" className="button_main">
                   {currentEmailTriggerId === undefined ? 'Create Send Email' : 'Update Send Email'}
                 </button>
               </div>

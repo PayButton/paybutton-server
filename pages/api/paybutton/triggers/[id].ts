@@ -58,6 +58,9 @@ export default async (req: any, res: any): Promise<void> => {
         case RESPONSE_MESSAGES.INVALID_URL_400.message:
           res.status(400).json(RESPONSE_MESSAGES.INVALID_URL_400)
           break
+        case RESPONSE_MESSAGES.NEW_ACCOUNT_TRIGGERS_403.message:
+          res.status(403).json(RESPONSE_MESSAGES.NEW_ACCOUNT_TRIGGERS_403)
+          break
         case RESPONSE_MESSAGES.LIMIT_TRIGGERS_PER_BUTTON_400.message:
           res.status(400).json(RESPONSE_MESSAGES.LIMIT_TRIGGERS_PER_BUTTON_400)
           break

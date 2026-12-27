@@ -10,7 +10,7 @@ import { getTransactionValue } from './transactionService'
 import { AllPrices, QuoteValues, fetchNearestPricesForNetworkAndTimestamp, fetchPricesForNetworkAndTimestamp, flattenTimestamp } from './priceService'
 import { runAsyncInBatches, sortByAmountDesc } from 'utils/index'
 import { BlockedWebhookDestinationError, WebhookTimeoutError, postToWebhook } from 'utils/webhookRequest'
-import { UserTriggerCredits, getTriggerCreditsDayStart, refreshUsersTriggerCredits } from './userService'
+import { UserTriggerCredits, canUserCreateTriggers, fetchUserProfileFromId, getTriggerCreditsDayStart, refreshUsersTriggerCredits } from './userService'
 import { TriggerPostRetryJobData, enqueueTriggerPostRetry } from 'jobs/triggerPostRetryQueue'
 import { randomBytes } from 'crypto'
 
@@ -172,6 +172,9 @@ export async function createTrigger (paybuttonId: string, values: CreatePaybutto
   const isEmailTrigger = values.isEmailTrigger
 
   await validateTriggerForPaybutton(paybuttonId, values)
+  if (!canUserCreateTriggers(await fetchUserProfileFromId(values.userId))) {
+    throw new Error(RESPONSE_MESSAGES.NEW_ACCOUNT_TRIGGERS_403.message)
+  }
   return await prisma.paybuttonTrigger.create({
     data: {
       paybuttonId,

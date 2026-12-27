@@ -1,6 +1,6 @@
 import { UserProfile } from '@prisma/client'
 import supertokensNode from 'supertokens-node'
-import { MAX_TRIGGER_CREDITS, RESPONSE_MESSAGES } from 'constants/index'
+import { MAX_TRIGGER_CREDITS, NEW_ACCOUNT_TRIGGER_DELAY_MS, RESPONSE_MESSAGES } from 'constants/index'
 import prisma from 'prisma-local/clientInstance'
 import crypto from 'crypto'
 import config from 'config/index'
@@ -202,6 +202,12 @@ export async function userRemainingProTime (id: string): Promise<number | null> 
 export function isUserPro (proUntil?: Date | null): boolean {
   if (proUntil == null) return false
   return new Date(proUntil).getTime() > Date.now()
+}
+
+export function canUserCreateTriggers (user: Pick<UserProfile, 'createdAt' | 'proUntil'>): boolean {
+  // createdAt is a string when the user comes from the page props
+  const accountAge = Date.now() - new Date(user.createdAt).getTime()
+  return isUserPro(user.proUntil) || accountAge >= NEW_ACCOUNT_TRIGGER_DELAY_MS
 }
 
 export function getUserTriggerCreditsLimit (
