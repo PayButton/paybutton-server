@@ -62,6 +62,29 @@ describe('Create by substring', () => {
         networkId: mockedBCHAddress.networkId
       })
     }))
+    expect(prismaMock.network.findUnique).not.toHaveBeenCalled()
+  })
+
+  it('Looks up the network of a testnet address', async () => {
+    prismaMock.address.upsert.mockResolvedValue(mockedBCHAddress)
+    prisma.address.upsert = prismaMock.address.upsert
+    prismaMock.network.findUnique.mockResolvedValue({ ...mockedNetwork, id: 3, slug: 'ectest' })
+    prisma.network.findUnique = prismaMock.network.findUnique
+
+    await addressService.upsertAddress('ectest:mockaddress')
+    expect(prismaMock.network.findUnique).toHaveBeenCalledWith({ where: { slug: 'ectest' } })
+    expect(prismaMock.address.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      create: expect.objectContaining({ networkId: 3 })
+    }))
+  })
+
+  it('Rejects an unknown network prefix', async () => {
+    prismaMock.network.findUnique.mockResolvedValue(null)
+    prisma.network.findUnique = prismaMock.network.findUnique
+
+    await expect(addressService.upsertAddress('dogecoin:mockaddress')).rejects.toThrow(
+      RESPONSE_MESSAGES.INVALID_NETWORK_SLUG_400.message
+    )
   })
 })
 
