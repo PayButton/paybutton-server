@@ -10,7 +10,7 @@ import { getTransactionValue } from './transactionService'
 import { AllPrices, QuoteValues, fetchNearestPricesForNetworkAndTimestamp, fetchPricesForNetworkAndTimestamp, flattenTimestamp } from './priceService'
 import { runAsyncInBatches, sortByAmountDesc } from 'utils/index'
 import { BlockedWebhookDestinationError, WebhookTimeoutError, postToWebhook } from 'utils/webhookRequest'
-import { UserTriggerCredits, getTriggerCreditsDayStart, refreshUsersTriggerCredits } from './userService'
+import { UserTriggerCredits, getTriggerCreditsDayStart, getUserTriggersLimit, refreshUsersTriggerCredits } from './userService'
 import { TriggerPostRetryJobData, enqueueTriggerPostRetry } from 'jobs/triggerPostRetryQueue'
 import { randomBytes } from 'crypto'
 
@@ -172,14 +172,26 @@ export async function createTrigger (paybuttonId: string, values: CreatePaybutto
   const isEmailTrigger = values.isEmailTrigger
 
   await validateTriggerForPaybutton(paybuttonId, values)
-  return await prisma.paybuttonTrigger.create({
-    data: {
-      paybuttonId,
-      emails,
-      postURL,
-      postData,
-      isEmailTrigger
+  return await prisma.$transaction(async (tx) => {
+    // Locks the user, so that simultaneous requests can't exceed the limit
+    await tx.$queryRaw`SELECT id FROM UserProfile WHERE id = ${values.userId} FOR UPDATE`
+    const user = await tx.userProfile.findUniqueOrThrow({ where: { id: values.userId }, select: { proUntil: true } })
+    const limit = getUserTriggersLimit(user)
+    if (Number.isFinite(limit)) {
+      const count = await tx.paybuttonTrigger.count({
+        where: { deletedAt: null, paybutton: { providerUserId: values.userId } }
+      })
+      if (count >= limit) throw new Error(RESPONSE_MESSAGES.LIMIT_TRIGGERS_PER_ACCOUNT_400.message)
     }
+    return await tx.paybuttonTrigger.create({
+      data: {
+        paybuttonId,
+        emails,
+        postURL,
+        postData,
+        isEmailTrigger
+      }
+    })
   })
 }
 

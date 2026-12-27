@@ -61,6 +61,9 @@ export default async (req: any, res: any): Promise<void> => {
         case RESPONSE_MESSAGES.LIMIT_TRIGGERS_PER_BUTTON_400.message:
           res.status(400).json(RESPONSE_MESSAGES.LIMIT_TRIGGERS_PER_BUTTON_400)
           break
+        case RESPONSE_MESSAGES.LIMIT_TRIGGERS_PER_ACCOUNT_400.message:
+          res.status(400).json(RESPONSE_MESSAGES.LIMIT_TRIGGERS_PER_ACCOUNT_400)
+          break
         case RESPONSE_MESSAGES.INVALID_DATA_JSON_400.message:
           res.status(400).json(RESPONSE_MESSAGES.INVALID_DATA_JSON_400)
           break
