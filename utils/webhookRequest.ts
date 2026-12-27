@@ -19,6 +19,13 @@ export class BlockedWebhookDestinationError extends Error {
   }
 }
 
+export class WebhookTimeoutError extends Error {
+  constructor (timeout: number) {
+    super(`timeout of ${timeout}ms exceeded`)
+    this.name = 'WebhookTimeoutError'
+  }
+}
+
 const NON_PUBLIC_IPV4_SUBNETS: Array<[string, number]> = [
   ['0.0.0.0', 8],
   ['10.0.0.0', 8],
@@ -125,7 +132,7 @@ export async function postToWebhook (url: string, data: unknown, timeout: number
       proxy: false
     })
   } catch (err) {
-    if (controller.signal.aborted) throw new Error(`timeout of ${timeout}ms exceeded`)
+    if (controller.signal.aborted) throw new WebhookTimeoutError(timeout)
     throw err
   } finally {
     clearTimeout(deadline)
