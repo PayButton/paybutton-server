@@ -163,6 +163,10 @@ async function validateTriggerForPaybutton (paybuttonId: string, values: CreateP
   } else if (postURL === '' || postData === '') {
     throw new Error(RESPONSE_MESSAGES.POST_URL_AND_DATA_MUST_BE_SET_TOGETHER_400.message)
   }
+
+  if (!isUpdate && !canUserCreateTriggers(await fetchUserProfileFromId(userId))) {
+    throw new Error(RESPONSE_MESSAGES.NEW_ACCOUNT_TRIGGERS_403.message)
+  }
 }
 
 export async function createTrigger (paybuttonId: string, values: CreatePaybuttonTriggerInput): Promise<PaybuttonTrigger> {
@@ -172,9 +176,6 @@ export async function createTrigger (paybuttonId: string, values: CreatePaybutto
   const isEmailTrigger = values.isEmailTrigger
 
   await validateTriggerForPaybutton(paybuttonId, values)
-  if (!canUserCreateTriggers(await fetchUserProfileFromId(values.userId))) {
-    throw new Error(RESPONSE_MESSAGES.NEW_ACCOUNT_TRIGGERS_403.message)
-  }
   return await prisma.paybuttonTrigger.create({
     data: {
       paybuttonId,
