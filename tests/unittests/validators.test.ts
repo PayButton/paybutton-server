@@ -247,6 +247,12 @@ describe('parsePaybuttonTriggerPOSTRequest non email', () => {
     }).toThrow(RESPONSE_MESSAGES.INVALID_URL_400.message)
   })
 
+  it('Internal URL throws error', () => {
+    expect(() => {
+      v.parsePaybuttonTriggerPOSTRequest({ ...data, postURL: 'http://users-service:3567/', postData: '{"key": "value"}' })
+    }).toThrow(RESPONSE_MESSAGES.INVALID_URL_400.message)
+  })
+
   it('Invalid if postData but no postURL', () => {
     expect(() => {
       v.parsePaybuttonTriggerPOSTRequest({ ...data, postData: '{"key": "value"}' })

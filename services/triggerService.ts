@@ -1,5 +1,4 @@
 import { PaybuttonTrigger, Prisma } from '@prisma/client'
-import axios from 'axios'
 import { RESPONSE_MESSAGES, NETWORK_TICKERS_FROM_ID, SUPPORTED_QUOTES_FROM_ID, TRIGGER_LOG_BATCH_SIZE, TRIGGER_POST_CONCURRENCY, TRIGGER_EMAIL_CONCURRENCY, N_OF_QUOTES, TRIGGER_PRICE_FALLBACK_MAX_DAYS } from 'constants/index'
 import prisma from 'prisma-local/clientInstance'
 import { EMPTY_OP_RETURN, OpReturnData, parseTriggerPostData } from 'utils/validators'
@@ -10,6 +9,7 @@ import { MAIL_FROM, MAIL_HTML_REPLACER, MAIL_SUBJECT, getMailerTransporter } fro
 import { getTransactionValue } from './transactionService'
 import { AllPrices, QuoteValues, fetchNearestPricesForNetworkAndTimestamp, fetchPricesForNetworkAndTimestamp, flattenTimestamp } from './priceService'
 import { runAsyncInBatches, sortByAmountDesc } from 'utils/index'
+import { postToWebhook } from 'utils/webhookRequest'
 import { UserTriggerCredits, refreshUsersTriggerCredits } from './userService'
 
 // Include Paybutton.owner user inline so we don't refetch per trigger
@@ -424,7 +424,7 @@ function makePostTask (
     try {
       const params = buildPostParams(trigger, tx, currency, valueStr, address)
       parsed = parseTriggerPostData({ userId: trigger.paybutton.user.id, postData: trigger.postData, postDataParameters: params })
-      const resp = await axios.post(trigger.postURL, parsed, { timeout: config.triggerPOSTTimeout })
+      const resp = await postToWebhook(trigger.postURL, parsed, config.triggerPOSTTimeout)
       // HTTP 2xx counts as accepted
       accepted = resp.status >= 200 && resp.status < 300
       data = { postedData: parsed, postedURL: trigger.postURL, responseData: resp.data }

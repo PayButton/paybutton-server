@@ -236,7 +236,7 @@ describe('create/update/delete trigger (soft-delete path)', () => {
   it('createTrigger rejects duplicate active kind in same paybutton', async () => {
     prismaMock.paybuttonTrigger.findMany.mockResolvedValue([{ id: 'addr-post', isEmailTrigger: false, deletedAt: null }] as any)
     await expect(
-      createTrigger('pb-1', { userId: 'user-1', isEmailTrigger: false, postURL: 'https://x', postData: '{}' })
+      createTrigger('pb-1', { userId: 'user-1', isEmailTrigger: false, postURL: 'https://x.example.com', postData: '{}' })
     ).rejects.toThrow()
   })
 
@@ -328,7 +328,7 @@ describe('executeAddressTriggers end-to-end (soft-deleted triggers ignored)', ()
     id: 't-post-A',
     isEmailTrigger: false,
     deletedAt: null,
-    postURL: 'https://post/a',
+    postURL: 'https://post.example.com/a',
     postData: '{"address": <address>, "outputAddresses": <outputAddresses>}',
     paybutton: { name: 'PB A', providerUserId: 'userA', user: userA, addresses: [{ address: { address: primaryAddr } }] }
   }
@@ -343,7 +343,7 @@ describe('executeAddressTriggers end-to-end (soft-deleted triggers ignored)', ()
     id: 't-post-B-del',
     isEmailTrigger: false,
     deletedAt: new Date(),
-    postURL: 'https://post/b',
+    postURL: 'https://post.example.com/b',
     postData: '{"address": <address>}',
     paybutton: { name: 'PB B', providerUserId: 'userB', user: userB, addresses: [{ address: { address: primaryAddr } }] }
   }
@@ -351,7 +351,7 @@ describe('executeAddressTriggers end-to-end (soft-deleted triggers ignored)', ()
     id: 't-post-B',
     isEmailTrigger: false,
     deletedAt: null,
-    postURL: 'https://post/b',
+    postURL: 'https://post.example.com/b',
     postData: '{"address": <address>}',
     paybutton: { name: 'PB B', providerUserId: 'userB', user: userB, addresses: [{ address: { address: primaryAddr } }] }
   }
@@ -497,7 +497,7 @@ describe('executeTriggersBatch mechanics', () => {
     id: 'tP',
     isEmailTrigger: false,
     deletedAt: null,
-    postURL: 'https://p',
+    postURL: 'https://p.example.com',
     postData: '{"address": <address>}',
     paybutton: { name: 'PB', providerUserId: 'u', user, addresses: [{ address: { address: primaryAddr } }] }
   }
@@ -593,7 +593,7 @@ describe('executeTriggersBatch mechanics', () => {
       id: 'tA',
       isEmailTrigger: false,
       deletedAt: null,
-      postURL: 'https://p/a',
+      postURL: 'https://p.example.com/a',
       postData: '{"address": <address>}',
       paybutton: { name: 'PB', providerUserId: 'u2', user: u2, addresses: [{ address: { address: primaryAddr } }] }
     }
@@ -601,7 +601,7 @@ describe('executeTriggersBatch mechanics', () => {
       id: 'tB',
       isEmailTrigger: false,
       deletedAt: null,
-      postURL: 'https://p/b',
+      postURL: 'https://p.example.com/b',
       postData: '{"address": <address>}',
       paybutton: { name: 'PB', providerUserId: 'u2', user: u2, addresses: [{ address: { address: primaryAddr } }] }
     }
@@ -609,7 +609,7 @@ describe('executeTriggersBatch mechanics', () => {
       id: 'tC',
       isEmailTrigger: false,
       deletedAt: null,
-      postURL: 'https://p/c',
+      postURL: 'https://p.example.com/c',
       postData: '{"address": <address>}',
       paybutton: { name: 'PB', providerUserId: 'u2', user: u2, addresses: [{ address: { address: primaryAddr } }] }
     }
@@ -670,7 +670,7 @@ describe('executeTriggersBatch with txs missing linked prices', () => {
     id,
     isEmailTrigger: false,
     deletedAt: null,
-    postURL: `https://p/${id}`,
+    postURL: `https://p.example.com/${id}`,
     postData,
     paybutton: { name: 'PB', providerUserId: 'u', user, addresses: [{ address: { address: primaryAddr } }] }
   })
@@ -773,7 +773,7 @@ describe('executeTriggersBatch with txs missing linked prices', () => {
     await executeTriggersBatch([{ address: primaryAddr, txs: [unpricedTx('h1')] }] as any, 1)
 
     expect(mockedAxios.post).toHaveBeenCalledTimes(1)
-    expect(mockedAxios.post.mock.calls[0][0]).toBe('https://p/tNoValue')
+    expect(mockedAxios.post.mock.calls[0][0]).toBe('https://p.example.com/tNoValue')
 
     const logs = allLogs()
     const valueLog = logs.find(l => l.triggerId === 'tValue')
@@ -797,7 +797,7 @@ describe('task-level error handling', () => {
     id: 'tP',
     isEmailTrigger: false,
     deletedAt: null,
-    postURL: 'https://p',
+    postURL: 'https://p.example.com',
     postData: '{"x": <invalid>}', // will break
     paybutton: { name: 'PB', providerUserId: 'u', user, addresses: [{ address: { address: primaryAddr } }] }
   }
