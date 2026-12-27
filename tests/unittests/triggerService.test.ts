@@ -16,8 +16,12 @@ import {
   createTrigger,
   updateTrigger,
   deleteTrigger,
-  TriggerLogActionType
+  TriggerLogActionType,
+  isRetryablePostError,
+  retryTriggerPost
 } from 'services/triggerService'
+import { enqueueTriggerPostRetry } from 'jobs/triggerPostRetryQueue'
+import { TRIGGER_POST_MAX_ATTEMPTS } from 'constants/index'
 
 import { parseTriggerPostData } from 'utils/validators'
 import { fetchPaybuttonById as fetchPaybuttonByIdMock, fetchPaybuttonWithTriggers as fetchPaybuttonWithTriggersMock } from 'services/paybuttonService'
@@ -87,6 +91,11 @@ jest.mock('utils/index', () => ({
   })
 }))
 
+jest.mock('jobs/triggerPostRetryQueue', () => ({
+  __esModule: true,
+  enqueueTriggerPostRetry: jest.fn(async () => {})
+}))
+
 jest.mock('services/priceService', () => ({
   ...jest.requireActual('services/priceService'),
   fetchPricesForNetworkAndTimestamp: jest.fn(),
@@ -130,6 +139,7 @@ const otherAddr2 = 'ecash:qother2'
 beforeEach((): void => {
   jest.clearAllMocks()
   prisma.paybuttonTrigger.findMany = prismaMock.paybuttonTrigger.findMany
+  prisma.paybuttonTrigger.findUnique = prismaMock.paybuttonTrigger.findUnique
   prisma.paybuttonTrigger.update = prismaMock.paybuttonTrigger.update
   prisma.paybuttonTrigger.updateMany = prismaMock.paybuttonTrigger.updateMany
   prisma.paybuttonTrigger.create = prismaMock.paybuttonTrigger.create
@@ -238,7 +248,7 @@ describe('create/update/delete trigger (soft-delete path)', () => {
   it('createTrigger rejects duplicate active kind in same paybutton', async () => {
     prismaMock.paybuttonTrigger.findMany.mockResolvedValue([{ id: 'addr-post', isEmailTrigger: false, deletedAt: null }] as any)
     await expect(
-      createTrigger('pb-1', { userId: 'user-1', isEmailTrigger: false, postURL: 'https://x', postData: '{}' })
+      createTrigger('pb-1', { userId: 'user-1', isEmailTrigger: false, postURL: 'https://x.example.com', postData: '{}' })
     ).rejects.toThrow()
   })
 
@@ -290,7 +300,8 @@ const makeLog = (over: Partial<TriggerLog> = {}): TriggerLog => ({
   updatedAt: over.updatedAt ?? now,
   triggerId: over.triggerId ?? 'trig_1',
   isError: over.isError ?? false,
-  actionType: over.actionType ?? ('PostData' as TriggerLogActionType)
+  actionType: over.actionType ?? ('PostData' as TriggerLogActionType),
+  attempt: over.attempt ?? 1
 })
 
 describe('fetchTriggerLogsForPaybutton basic paging/sorting', () => {
@@ -330,7 +341,7 @@ describe('executeAddressTriggers end-to-end (soft-deleted triggers ignored)', ()
     id: 't-post-A',
     isEmailTrigger: false,
     deletedAt: null,
-    postURL: 'https://post/a',
+    postURL: 'https://post.example.com/a',
     postData: '{"address": <address>, "outputAddresses": <outputAddresses>}',
     paybutton: { name: 'PB A', providerUserId: 'userA', user: userA, addresses: [{ address: { address: primaryAddr } }] }
   }
@@ -345,7 +356,7 @@ describe('executeAddressTriggers end-to-end (soft-deleted triggers ignored)', ()
     id: 't-post-B-del',
     isEmailTrigger: false,
     deletedAt: new Date(),
-    postURL: 'https://post/b',
+    postURL: 'https://post.example.com/b',
     postData: '{"address": <address>}',
     paybutton: { name: 'PB B', providerUserId: 'userB', user: userB, addresses: [{ address: { address: primaryAddr } }] }
   }
@@ -353,7 +364,7 @@ describe('executeAddressTriggers end-to-end (soft-deleted triggers ignored)', ()
     id: 't-post-B',
     isEmailTrigger: false,
     deletedAt: null,
-    postURL: 'https://post/b',
+    postURL: 'https://post.example.com/b',
     postData: '{"address": <address>}',
     paybutton: { name: 'PB B', providerUserId: 'userB', user: userB, addresses: [{ address: { address: primaryAddr } }] }
   }
@@ -499,7 +510,7 @@ describe('executeTriggersBatch mechanics', () => {
     id: 'tP',
     isEmailTrigger: false,
     deletedAt: null,
-    postURL: 'https://p',
+    postURL: 'https://p.example.com',
     postData: '{"address": <address>}',
     paybutton: { name: 'PB', providerUserId: 'u', user, addresses: [{ address: { address: primaryAddr } }] }
   }
@@ -595,7 +606,7 @@ describe('executeTriggersBatch mechanics', () => {
       id: 'tA',
       isEmailTrigger: false,
       deletedAt: null,
-      postURL: 'https://p/a',
+      postURL: 'https://p.example.com/a',
       postData: '{"address": <address>}',
       paybutton: { name: 'PB', providerUserId: 'u2', user: u2, addresses: [{ address: { address: primaryAddr } }] }
     }
@@ -603,7 +614,7 @@ describe('executeTriggersBatch mechanics', () => {
       id: 'tB',
       isEmailTrigger: false,
       deletedAt: null,
-      postURL: 'https://p/b',
+      postURL: 'https://p.example.com/b',
       postData: '{"address": <address>}',
       paybutton: { name: 'PB', providerUserId: 'u2', user: u2, addresses: [{ address: { address: primaryAddr } }] }
     }
@@ -611,7 +622,7 @@ describe('executeTriggersBatch mechanics', () => {
       id: 'tC',
       isEmailTrigger: false,
       deletedAt: null,
-      postURL: 'https://p/c',
+      postURL: 'https://p.example.com/c',
       postData: '{"address": <address>}',
       paybutton: { name: 'PB', providerUserId: 'u2', user: u2, addresses: [{ address: { address: primaryAddr } }] }
     }
@@ -672,7 +683,7 @@ describe('executeTriggersBatch with txs missing linked prices', () => {
     id,
     isEmailTrigger: false,
     deletedAt: null,
-    postURL: `https://p/${id}`,
+    postURL: `https://p.example.com/${id}`,
     postData,
     paybutton: { name: 'PB', providerUserId: 'u', user, addresses: [{ address: { address: primaryAddr } }] }
   })
@@ -775,7 +786,7 @@ describe('executeTriggersBatch with txs missing linked prices', () => {
     await executeTriggersBatch([{ address: primaryAddr, txs: [unpricedTx('h1')] }] as any, 1)
 
     expect(mockedAxios.post).toHaveBeenCalledTimes(1)
-    expect(mockedAxios.post.mock.calls[0][0]).toBe('https://p/tNoValue')
+    expect(mockedAxios.post.mock.calls[0][0]).toBe('https://p.example.com/tNoValue')
 
     const logs = allLogs()
     const valueLog = logs.find(l => l.triggerId === 'tValue')
@@ -799,7 +810,7 @@ describe('task-level error handling', () => {
     id: 'tP',
     isEmailTrigger: false,
     deletedAt: null,
-    postURL: 'https://p',
+    postURL: 'https://p.example.com',
     postData: '{"x": <invalid>}', // will break
     paybutton: { name: 'PB', providerUserId: 'u', user, addresses: [{ address: { address: primaryAddr } }] }
   }
@@ -871,6 +882,182 @@ describe('fetchTriggerLogsForPaybutton edges', () => {
 })
 
 // ------------------------------
+// retries of failed post triggers
+// ------------------------------
+describe('post trigger retries', () => {
+  const mockedEnqueue = enqueueTriggerPostRetry as jest.MockedFunction<typeof enqueueTriggerPostRetry>
+  const axiosError = (status?: number): any => Object.assign(
+    new Error(status === undefined ? 'timeout of 3000ms exceeded' : `Request failed with status code ${status}`),
+    { isAxiosError: true, response: status === undefined ? undefined : { status } }
+  )
+  const user = makeUser({ id: 'u', emailCredits: 5, postCredits: 5 })
+  const trigPost = {
+    id: 'tP',
+    isEmailTrigger: false,
+    deletedAt: null,
+    postURL: 'https://p.example.com',
+    postData: '{"address": <address>}',
+    paybutton: { name: 'PB', providerUserId: 'u', user, addresses: [{ address: { address: primaryAddr } }] }
+  }
+  const tx = {
+    hash: 'h',
+    amount: new Prisma.Decimal(1),
+    paymentId: '',
+    confirmed: true,
+    message: '',
+    timestamp: 1700000000,
+    address: primaryAddr,
+    rawMessage: '',
+    inputAddresses: [],
+    outputAddresses: [],
+    prices: [
+      { price: { value: new Prisma.Decimal('0.5'), quoteId: 1 } },
+      { price: { value: new Prisma.Decimal('0.6'), quoteId: 2 } }
+    ]
+  }
+  const retryJob = (over: Record<string, unknown> = {}): any => ({
+    retryId: 'r1',
+    triggerId: 'tP',
+    postURL: 'https://p.example.com',
+    postData: '{"address": <address>}',
+    postedData: { address: primaryAddr },
+    attempt: 2,
+    firstAttemptAt: Date.now() - 1000,
+    ...over
+  })
+
+  beforeEach((): void => {
+    mockedParse.mockImplementation((args: { postData: string }) => JSON.parse(args.postData.replace('<address>', '"' + primaryAddr + '"')))
+    prismaMock.triggerLog.createMany.mockResolvedValue({ count: 0 } as any)
+    prismaMock.triggerLog.create.mockResolvedValue({} as any)
+    prismaMock.userProfile.findMany.mockResolvedValue([user])
+    prismaMock.userProfile.update.mockResolvedValue({} as any)
+    prismaMock.paybuttonTrigger.findUnique.mockResolvedValue(trigPost as any)
+    mockedEnqueue.mockResolvedValue(undefined)
+  })
+
+  it('isRetryablePostError retries only errors that may be temporary', () => {
+    expect(isRetryablePostError(axiosError())).toBe(true)
+    expect(isRetryablePostError(axiosError(502))).toBe(true)
+    expect(isRetryablePostError(axiosError(500))).toBe(true)
+    expect(isRetryablePostError(axiosError(429))).toBe(true)
+    expect(isRetryablePostError(axiosError(408))).toBe(true)
+    expect(isRetryablePostError(axiosError(400))).toBe(false)
+    expect(isRetryablePostError(axiosError(404))).toBe(false)
+    expect(isRetryablePostError(new Error('bad json'))).toBe(false)
+  })
+
+  it('schedules a retry of a post that failed with a 5xx, charging the first attempt only', async () => {
+    mockedAxios.post.mockRejectedValueOnce(axiosError(502))
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([trigPost] as any)
+
+    await executeTriggersBatch([{ address: primaryAddr, txs: [tx] }] as any, 1)
+
+    expect(mockedEnqueue).toHaveBeenCalledTimes(1)
+    const [job, delay] = mockedEnqueue.mock.calls[0]
+    expect(job).toMatchObject({
+      triggerId: 'tP',
+      postURL: 'https://p.example.com',
+      postData: '{"address": <address>}',
+      postedData: { address: primaryAddr },
+      attempt: 2
+    })
+    expect(delay).toBeGreaterThan(4000)
+    expect(delay).toBeLessThanOrEqual(5000)
+    const upd = prismaMock.userProfile.update.mock.calls[0][0] as any
+    expect(upd.data.postCredits.decrement).toBe(1)
+  })
+
+  it('does not retry posts rejected with a 4xx or that could not be built', async () => {
+    mockedAxios.post.mockRejectedValueOnce(axiosError(400))
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([trigPost] as any)
+    await executeTriggersBatch([{ address: primaryAddr, txs: [tx] }] as any, 1)
+
+    mockedParse.mockImplementation(() => { throw new Error('bad json') })
+    await executeTriggersBatch([{ address: primaryAddr, txs: [tx] }] as any, 1)
+
+    expect(mockedEnqueue).not.toHaveBeenCalled()
+  })
+
+  it('does not break the batch if a retry cannot be scheduled', async () => {
+    mockedAxios.post.mockRejectedValueOnce(axiosError())
+    mockedEnqueue.mockRejectedValueOnce(new Error('redis down'))
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([trigPost] as any)
+
+    await expect(executeTriggersBatch([{ address: primaryAddr, txs: [tx] }] as any, 1)).resolves.toBeUndefined()
+    expect(prismaMock.triggerLog.createMany).toHaveBeenCalled()
+  })
+
+  it('a successful retry is logged with its attempt number and not retried again', async () => {
+    mockedAxios.post.mockResolvedValueOnce({ status: 200, data: 'ok' })
+
+    await retryTriggerPost(retryJob({ attempt: 3 }))
+
+    expect(mockedAxios.post).toHaveBeenCalledWith('https://p.example.com', { address: primaryAddr }, expect.objectContaining({ maxRedirects: 0, proxy: false }))
+    const log = prismaMock.triggerLog.create.mock.calls[0][0].data as any
+    expect(log).toMatchObject({ triggerId: 'tP', isError: false, actionType: 'PostData', attempt: 3 })
+    expect(mockedEnqueue).not.toHaveBeenCalled()
+    expect(prismaMock.userProfile.update).not.toHaveBeenCalled()
+  })
+
+  it('a failed retry is logged and the next one scheduled per the schedule', async () => {
+    mockedAxios.post.mockRejectedValueOnce(axiosError(503))
+    const firstAttemptAt = Date.now() - 1000
+
+    await retryTriggerPost(retryJob({ attempt: 2, firstAttemptAt }))
+
+    const log = prismaMock.triggerLog.create.mock.calls[0][0].data as any
+    expect(log).toMatchObject({ isError: true, attempt: 2 })
+    expect(JSON.parse(log.data).errorMessage).toContain('503')
+    expect(mockedEnqueue).toHaveBeenCalledTimes(1)
+    const [job, delay] = mockedEnqueue.mock.calls[0]
+    expect(job.attempt).toBe(3)
+    // attempt 3 is 10s after the first one
+    expect(delay).toBeGreaterThan(8000)
+    expect(delay).toBeLessThanOrEqual(9000)
+  })
+
+  it('does not post a retry to an internal address, nor retry it again', async () => {
+    const postURL = 'http://127.0.0.1:3567'
+    prismaMock.paybuttonTrigger.findUnique.mockResolvedValueOnce({ ...trigPost, postURL } as any)
+
+    await retryTriggerPost(retryJob({ postURL }))
+
+    expect(mockedAxios.post).not.toHaveBeenCalled()
+    const log = prismaMock.triggerLog.create.mock.calls[0][0].data as any
+    expect(JSON.parse(log.data).errorName).toBe('BlockedWebhookDestinationError')
+    expect(mockedEnqueue).not.toHaveBeenCalled()
+  })
+
+  it('still schedules the next retry if logging fails', async () => {
+    mockedAxios.post.mockRejectedValueOnce(axiosError(503))
+    prismaMock.triggerLog.create.mockRejectedValueOnce(new Error('db down'))
+
+    await expect(retryTriggerPost(retryJob())).rejects.toThrow('db down')
+    expect(mockedEnqueue).toHaveBeenCalledTimes(1)
+  })
+
+  it('gives up after the last attempt', async () => {
+    mockedAxios.post.mockRejectedValueOnce(axiosError(503))
+    await retryTriggerPost(retryJob({ attempt: TRIGGER_POST_MAX_ATTEMPTS }))
+    expect(prismaMock.triggerLog.create).toHaveBeenCalledTimes(1)
+    expect(mockedEnqueue).not.toHaveBeenCalled()
+  })
+
+  it('drops retries of deleted or changed triggers', async () => {
+    prismaMock.paybuttonTrigger.findUnique.mockResolvedValueOnce({ ...trigPost, deletedAt: new Date() } as any)
+    await retryTriggerPost(retryJob())
+    prismaMock.paybuttonTrigger.findUnique.mockResolvedValueOnce({ ...trigPost, postURL: 'https://other.example.com' } as any)
+    await retryTriggerPost(retryJob())
+    prismaMock.paybuttonTrigger.findUnique.mockResolvedValueOnce(null)
+    await retryTriggerPost(retryJob())
+
+    expect(mockedAxios.post).not.toHaveBeenCalled()
+    expect(prismaMock.triggerLog.create).not.toHaveBeenCalled()
+  })
+})
+
+// ------------------------------
 // Out-of-credits log deduplication
 // ------------------------------
 describe('out-of-credits log deduplication', () => {
@@ -937,7 +1124,7 @@ describe('out-of-credits log deduplication', () => {
       isEmailTrigger: false,
       deletedAt: null,
       outOfCreditsLoggedAt: null,
-      postURL: 'https://p/zero',
+      postURL: 'https://p.example.com/zero',
       postData: '{"address": <address>}',
       paybutton: { name: 'PB', providerUserId: 'uZero', user: uZero, addresses: [{ address: { address: primaryAddr } }] }
     }
@@ -973,7 +1160,7 @@ describe('out-of-credits log deduplication', () => {
       isEmailTrigger: false,
       deletedAt: null,
       outOfCreditsLoggedAt: laterToday,
-      postURL: 'https://p/zero',
+      postURL: 'https://p.example.com/zero',
       postData: '{"value": <value>}',
       paybutton: { name: 'PB', providerUserId: 'uZero', user: uZero, addresses: [{ address: { address: primaryAddr } }] }
     }
@@ -998,7 +1185,7 @@ describe('out-of-credits log deduplication', () => {
       isEmailTrigger: false,
       deletedAt: null,
       outOfCreditsLoggedAt: yesterday,
-      postURL: 'https://p/zero',
+      postURL: 'https://p.example.com/zero',
       postData: '{"address": <address>}',
       paybutton: { name: 'PB', providerUserId: 'uZero', user: uZero, addresses: [{ address: { address: primaryAddr } }] }
     }
@@ -1023,7 +1210,7 @@ describe('out-of-credits log deduplication', () => {
       isEmailTrigger: false,
       deletedAt: null,
       outOfCreditsLoggedAt: null,
-      postURL: 'https://p/mid',
+      postURL: 'https://p.example.com/mid',
       postData: '{"address": <address>}',
       paybutton: { name: 'PB', providerUserId: 'uOne', user: uOne, addresses: [{ address: { address: primaryAddr } }] }
     }
@@ -1049,7 +1236,7 @@ describe('out-of-credits log deduplication', () => {
       isEmailTrigger: false,
       deletedAt: null,
       outOfCreditsLoggedAt: null,
-      postURL: 'https://p/err',
+      postURL: 'https://p.example.com/err',
       postData: '{"address": <address>}',
       paybutton: { name: 'PB', providerUserId: 'uOne', user: uOne, addresses: [{ address: { address: primaryAddr } }] }
     }
@@ -1077,7 +1264,7 @@ describe('out-of-credits log deduplication', () => {
       isEmailTrigger: false,
       deletedAt: null,
       outOfCreditsLoggedAt: null,
-      postURL: 'https://p/zero',
+      postURL: 'https://p.example.com/zero',
       postData: '{"address": <address>}',
       paybutton: { name: 'PB', providerUserId: 'uZero', user: uZero, addresses: [{ address: { address: primaryAddr } }] }
     })) as any)

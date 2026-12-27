@@ -1,6 +1,6 @@
 import { Prisma, Address } from '@prisma/client'
 import prisma from 'prisma-local/clientInstance'
-import { RESPONSE_MESSAGES } from 'constants/index'
+import { NETWORK_IDS_FROM_SLUGS, RESPONSE_MESSAGES } from 'constants/index'
 import { getNetworkFromSlug } from 'services/networkService'
 
 const addressWithTransactionAndNetwork = Prisma.validator<Prisma.AddressDefaultArgs>()({
@@ -207,7 +207,8 @@ export async function upsertAddress (
   includeTransactions = false
 ): Promise<AddressWithTransactions> {
   const prefix = addressString.split(':')[0].toLowerCase()
-  const network = await getNetworkFromSlug(prefix)
+  // Mainnet ids are known constants; only other networks need a query.
+  const networkId = NETWORK_IDS_FROM_SLUGS[prefix] ?? (await getNetworkFromSlug(prefix)).id
   const localPrisma = prismaTransaction ?? prisma
   return await localPrisma.address.upsert({
     where: {
@@ -215,7 +216,7 @@ export async function upsertAddress (
     },
     create: {
       address: addressString.toLowerCase(),
-      networkId: Number(network.id)
+      networkId
     },
     update: {
     },

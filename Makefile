@@ -9,7 +9,8 @@ prod:
 	docker compose -f docker-compose-prod.yml --env-file .env --env-file .env.local up --build -d
 
 stop-prod:
-	docker compose -f docker-compose-prod.yml down
+	$(touch_local_env)
+	docker compose -f docker-compose-prod.yml --env-file .env --env-file .env.local down
 
 reset-prod:
 	make stop-prod && make prod
