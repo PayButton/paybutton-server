@@ -112,12 +112,22 @@ export async function postToWebhook (url: string, data: unknown, timeout: number
   // Also covers IP addresses, for which no lookup is made
   if (!isWebhookURLAllowed(url)) throw new BlockedWebhookDestinationError()
 
-  return await axios.post(url, data, {
-    timeout,
-    httpAgent,
-    httpsAgent,
-    // A redirect or a proxy would bypass the checks above
-    maxRedirects: 0,
-    proxy: false
-  })
+  // With redirects disabled, the axios timeout does not cover the DNS lookup
+  const controller = new AbortController()
+  const deadline = setTimeout(() => controller.abort(), timeout)
+  try {
+    return await axios.post(url, data, {
+      signal: controller.signal,
+      httpAgent,
+      httpsAgent,
+      // A redirect or a proxy would bypass the checks above
+      maxRedirects: 0,
+      proxy: false
+    })
+  } catch (err) {
+    if (controller.signal.aborted) throw new Error(`timeout of ${timeout}ms exceeded`)
+    throw err
+  } finally {
+    clearTimeout(deadline)
+  }
 }

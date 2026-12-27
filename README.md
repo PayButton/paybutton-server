@@ -313,7 +313,8 @@ type: number | "Inf"
 ---
 
 - For production, set `ENVIRONMENT=production` in `.env.local.` This optimizes the build for performance and skips the setup of various dev tools (like LiveReload).
-- Production also requires `SUPERTOKENS_API_KEY` in `.env.local`: a random string of at least 20 characters (e.g. the output of `openssl rand -hex 32`) shared by the server and the SuperTokens core. `make prod` fails if it is not set.
+- Production also requires `SUPERTOKENS_API_KEY` in `.env.local`: a random string of at least 20 characters (e.g. the output of `openssl rand -hex 32`) shared by the server and the SuperTokens core. `make prod` and `make stop-prod` fail if it is not set.
+- In production, ports 3000 (site), 5000 (WebSocket server), 3567 (SuperTokens) and 6379 (Redis) are only reachable from the host itself. A reverse proxy running on the same host is required to make the site and the WebSocket server public.
 - The SuperTokens dashboard (`/api/auth/dashboard`) is disabled by default. To enable it, set `SUPERTOKENS_DASHBOARD_ADMINS` in `.env.local` to a comma-separated list of the dashboard user emails allowed to make changes.
 <!--
 - Enable _social login_ by filling up `.env` or `.env.local` file with your social provider credentials. You can get testing credentials and more detailed instructions [here](https://supertokens.com/docs/thirdpartyemailpassword/quick-setup/backend#2-initialise-supertokens).

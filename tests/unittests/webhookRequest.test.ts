@@ -98,4 +98,10 @@ describe('postToWebhook', () => {
     expect(lookupSpy).toHaveBeenCalled()
     expect(requests).toBe(0)
   })
+
+  it('times out when the DNS lookup hangs', async () => {
+    const lookupSpy = jest.spyOn(dns, 'lookup').mockImplementation((() => {}) as any)
+    await expect(postToWebhook('http://example.com', {}, 50)).rejects.toThrow('timeout of 50ms exceeded')
+    expect(lookupSpy).toHaveBeenCalled()
+  })
 })
