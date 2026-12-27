@@ -20,6 +20,8 @@ const activeTriggers = async (): Promise<number> =>
 beforeAll(async () => {
   await clearPaybuttonsAndAddresses()
   await createUserProfile(USER)
+  // Not a new account, which could have other restrictions
+  await prisma.userProfile.update({ where: { id: USER }, data: { createdAt: new Date(0) } })
   for (let i = 0; i < LIMIT + 2; i++) paybuttonIds.push((await createPaybuttonForUser(USER)).paybutton.id)
 })
 
