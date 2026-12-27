@@ -36,6 +36,8 @@ export default function RegisteredUsers ({ users }: IProps): JSX.Element {
     {
       Header: () => (<div className="text-center">Admin</div>),
       accessor: 'isAdmin',
+      // The default sort type treats all booleans as equal.
+      sortType: 'basic',
       Cell: ({ cell }: CellProps<UserWithSupertokens>) => (
         <div className="text-center">
           {cell.value === true ? <span className={style.admin}>Yes</span> : 'No'}
@@ -49,7 +51,7 @@ export default function RegisteredUsers ({ users }: IProps): JSX.Element {
     // Keep the raw timestamp so that sorting is chronological; it's only formatted for display.
     registered: user.stUser?.timeJoined ?? null,
     email: (user.stUser?.email === undefined || user.stUser?.email === '') ? user.userProfile?.id : user.stUser?.email,
-    isAdmin: user.userProfile?.isAdmin
+    isAdmin: user.userProfile?.isAdmin === true
   }))
 
   return <>
