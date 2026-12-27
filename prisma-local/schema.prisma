@@ -231,6 +231,8 @@ model TriggerLog {
   actionType   String
   data       String               @db.LongText
   attempt    Int                  @default(1)
+
+  @@index([isError, createdAt])
 }
 
 model SideshiftShift {
