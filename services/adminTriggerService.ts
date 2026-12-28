@@ -33,6 +33,9 @@ export interface AdminTrigger {
 // Prisma passes these through to LIKE, where they would match other characters
 const escapeLike = (value: string): string => value.replace(/[\\%_]/g, '\\$&')
 
+// Accepts a link to the button's page too, as that is where its id is visible
+const parseButtonId = (search: string): string => search.match(/\/button\/([^/?#]+)/)?.[1] ?? search
+
 async function fetchOwnerIdsByEmail (email: string): Promise<string[]> {
   // Matches the start of the email or of its domain
   const { users } = await supertokensNode.getUsersNewestFirst({
@@ -83,7 +86,7 @@ async function buildWhere (filters: AdminTriggerFilters): Promise<Prisma.Paybutt
         conditions.push({ OR: [{ postURL: { contains } }, { emails: { contains } }] })
         break
       case 'button':
-        conditions.push({ paybutton: { name: { contains } } })
+        conditions.push({ OR: [{ paybuttonId: parseButtonId(filters.search) }, { paybutton: { name: { contains } } }] })
         break
     }
   }

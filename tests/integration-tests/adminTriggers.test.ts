@@ -100,6 +100,19 @@ describe('GET /api/admin/triggers', () => {
     expect(await listed({ searchField: 'destination', search: 'victim@' })).toEqual(['badEmail'])
   })
 
+  it('searches by any part of the target URL', async () => {
+    expect(await listed({ searchField: 'destination', search: 'service:3567/a' })).toEqual(['internalWebhook'])
+  })
+
+  it('searches by button name, id or link', async () => {
+    const { name } = await prisma.paybutton.findUniqueOrThrow({ where: { id: badPaybuttonId } })
+    const searches = [name, name.slice(1), badPaybuttonId, `https://paybutton.org/button/${badPaybuttonId}?a=b`]
+    for (const search of searches) {
+      expect(await listed({ searchField: 'button', search })).toEqual(['badEmail', 'internalWebhook'])
+    }
+    expect(await listed({ searchField: 'button', search: 'https://paybutton.org/button/unknown' })).toEqual([])
+  })
+
   it('does not treat a search as a pattern', async () => {
     expect(await listed({ searchField: 'destination', search: 'a_b' })).toEqual(['goodWebhook'])
     expect(await listed({ searchField: 'destination', search: '%' })).toEqual([])
