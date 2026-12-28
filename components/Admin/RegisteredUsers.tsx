@@ -3,13 +3,14 @@ import style from './admin.module.css'
 import moment from 'moment'
 import TableContainer from '../../components/TableContainer/TableContainer'
 import { Cell, CellProps } from 'react-table'
+import Loading from 'components/Loading'
 
 interface IProps {
-  users: UserWithSupertokens[]
+  users: UserWithSupertokens[] | undefined
 }
 
 export default function RegisteredUsers ({ users }: IProps): JSX.Element {
-  if (users === undefined) return <></>
+  if (users === undefined) return <Loading />
 
   const columns = [
     {
@@ -34,18 +35,15 @@ export default function RegisteredUsers ({ users }: IProps): JSX.Element {
       )
     },
     {
-      Header: () => (<div className="text-center">Admin</div>),
+      Header: 'Admin',
       accessor: 'isAdmin',
       // The default sort type treats all booleans as equal.
       sortType: 'basic',
       Cell: ({ cell }: CellProps<UserWithSupertokens>) => (
-        <div className="text-center">
-          {cell.value === true ? <span className={style.admin}>Yes</span> : 'No'}
-        </div>
+        <>{cell.value === true ? <span className={style.admin}>Yes</span> : 'No'}</>
       )
     }
   ]
-  console.log({ users })
   const data = users.map(user => ({
     id: (user.stUser?.id === undefined || user.stUser?.id === '') ? user.userProfile?.id : user.stUser?.id,
     // Keep the raw timestamp so that sorting is chronological; it's only formatted for display.
@@ -54,8 +52,5 @@ export default function RegisteredUsers ({ users }: IProps): JSX.Element {
     isAdmin: user.userProfile?.isAdmin === true
   }))
 
-  return <>
-    <h3>Registered Users</h3>
-    <TableContainer columns={columns} data={data} ssr />
-  </>
+  return <TableContainer columns={columns} data={data} opts={{ sortColumn: 'registered' }} ssr />
 }

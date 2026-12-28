@@ -3,7 +3,7 @@ import supertokensNode from 'supertokens-node'
 import prisma from 'prisma-local/clientInstance'
 import { RESPONSE_MESSAGES } from 'constants/index'
 import { isWebhookURLAllowed } from 'utils/webhookRequest'
-import { AdminTriggerFilters, AdminTriggersUpdateInput } from 'utils/validators'
+import { AdminTriggerFilters, AdminTriggerSort, AdminTriggersUpdateInput } from 'utils/validators'
 import { log } from 'utils/logger'
 
 // Supertokens returns at most this many users per search, without telling
@@ -131,25 +131,87 @@ async function fetchLastRun (triggerId: string): Promise<AdminTrigger['lastRun']
   }
 }
 
+const TRIGGER_INCLUDE = Prisma.validator<Prisma.PaybuttonTriggerInclude>()({
+  paybutton: {
+    select: { name: true, user: { select: { id: true, triggersDisabledAt: true } } }
+  }
+})
+
+type TriggerWithOwner = Prisma.PaybuttonTriggerGetPayload<{ include: typeof TRIGGER_INCLUDE }>
+
+function buildOrderBy (sortBy: AdminTriggerSort['sortBy'], dir: Prisma.SortOrder): Prisma.PaybuttonTriggerOrderByWithRelationInput[] {
+  switch (sortBy) {
+    case 'button':
+      return [{ paybutton: { name: dir } }]
+    case 'destination':
+      return [{ isEmailTrigger: dir }, { postURL: dir }, { emails: dir }]
+    case 'status':
+      // Nulls sort first, which groups the triggers as active, disabled, then account blocked
+      return [{ paybutton: { user: { triggersDisabledAt: dir } } }, { disabledAt: dir }]
+    default:
+      return [{ createdAt: dir }]
+  }
+}
+
+/**
+ * For the columns whose values aren't in the triggers table: sorts the ids of
+ * every matching trigger in memory, to then load only the ones of the page.
+ */
+async function fetchPageSortedInMemory (
+  where: Prisma.PaybuttonTriggerWhereInput,
+  { sortBy, sortDesc }: AdminTriggerSort,
+  skip: number,
+  take: number
+): Promise<TriggerWithOwner[]> {
+  const matching = await prisma.paybuttonTrigger.findMany({
+    where,
+    select: { id: true, paybutton: { select: { providerUserId: true } } }
+  })
+  const sortKeys = new Map<string, string | number>()
+  if (sortBy === 'owner') {
+    const emails = await fetchOwnerEmails(matching.map(t => t.paybutton.providerUserId))
+    // The table shows the id of the owners whose email is unknown
+    for (const t of matching) sortKeys.set(t.id, (emails.get(t.paybutton.providerUserId) ?? t.paybutton.providerUserId).toLowerCase())
+  } else {
+    const lastLogs = await prisma.triggerLog.groupBy({ by: ['triggerId'], where: { trigger: where }, _max: { id: true } })
+    const lastLogIds = new Map(lastLogs.map(l => [l.triggerId, l._max.id]))
+    // Log ids grow with time. Triggers that never ran come before every other one.
+    for (const t of matching) sortKeys.set(t.id, lastLogIds.get(t.id) ?? 0)
+  }
+  const direction = sortDesc ? -1 : 1
+  const compare = (a: string | number, b: string | number): number => a < b ? -1 : a > b ? 1 : 0
+  const pageIds = matching
+    .map(t => t.id)
+    .sort((a, b) => {
+      const byKey = compare(sortKeys.get(a) as string | number, sortKeys.get(b) as string | number)
+      // The id keeps triggers with the same value from moving between pages
+      return direction * (byKey !== 0 ? byKey : compare(a, b))
+    })
+    .slice(skip, skip + take)
+  const triggers = await prisma.paybuttonTrigger.findMany({ where: { id: { in: pageIds } }, include: TRIGGER_INCLUDE })
+  return pageIds.flatMap(id => triggers.find(t => t.id === id) ?? [])
+}
+
 export async function fetchAdminTriggers (
   filters: AdminTriggerFilters,
   page: number,
-  pageSize: number
+  pageSize: number,
+  sort: AdminTriggerSort = { sortBy: 'createdAt', sortDesc: true }
 ): Promise<{ triggers: AdminTrigger[], totalCount: number }> {
   const where = await buildWhere(filters)
+  const dir = sort.sortDesc ? 'desc' : 'asc'
+  const skip = page * pageSize
   const [triggers, totalCount] = await Promise.all([
-    prisma.paybuttonTrigger.findMany({
-      where,
-      include: {
-        paybutton: {
-          select: { name: true, user: { select: { id: true, triggersDisabledAt: true } } }
-        }
-      },
-      // The id keeps triggers created at the same time from moving between pages
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      skip: page * pageSize,
-      take: pageSize
-    }),
+    sort.sortBy === 'owner' || sort.sortBy === 'lastRun'
+      ? fetchPageSortedInMemory(where, sort, skip, pageSize)
+      : prisma.paybuttonTrigger.findMany({
+        where,
+        include: TRIGGER_INCLUDE,
+        // The id keeps triggers with the same value from moving between pages
+        orderBy: [...buildOrderBy(sort.sortBy, dir), { id: dir }],
+        skip,
+        take: pageSize
+      }),
     prisma.paybuttonTrigger.count({ where })
   ])
   // One query per trigger: a nested `logs: { take: 1 }` can make Prisma load every log

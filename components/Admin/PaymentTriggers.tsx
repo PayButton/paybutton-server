@@ -1,8 +1,10 @@
 import { FormEvent, useCallback, useEffect, useState } from 'react'
 import moment from 'moment'
 import type { AdminTrigger } from 'services/adminTriggerService'
-import type { AdminTriggerFilters, AdminTriggersUpdateInput } from 'utils/validators'
+import type { AdminTriggerFilters, AdminTriggerSort, AdminTriggersUpdateInput } from 'utils/validators'
 import style from './admin.module.css'
+import SortableTh, { SortState } from './SortableTh'
+import type { TabBadge } from './Tabs'
 
 const PAGE_SIZE = 25
 
@@ -55,8 +57,22 @@ function Status ({ trigger }: { trigger: Trigger }): JSX.Element {
   return <span className={style.sync_ok}>Active</span>
 }
 
-export default function PaymentTriggers (): JSX.Element {
+const COLUMNS: Array<{ key: AdminTriggerSort['sortBy'], title: string }> = [
+  { key: 'createdAt', title: 'Created' },
+  { key: 'owner', title: 'Owner' },
+  { key: 'button', title: 'Button' },
+  { key: 'destination', title: 'Target' },
+  { key: 'lastRun', title: 'Last run' },
+  { key: 'status', title: 'Status' }
+]
+
+interface IProps {
+  onBadge: (badge: TabBadge | undefined) => void
+}
+
+export default function PaymentTriggers ({ onBadge }: IProps): JSX.Element {
   const [filters, setFilters] = useState(INITIAL_FILTERS)
+  const [sort, setSort] = useState<SortState<AdminTriggerSort['sortBy']>>({ key: 'createdAt', desc: true })
   const [searchInput, setSearchInput] = useState('')
   const [page, setPage] = useState(0)
   const [refreshCount, setRefreshCount] = useState(0)
@@ -74,6 +90,8 @@ export default function PaymentTriggers (): JSX.Element {
     const params = new URLSearchParams({
       ...filters,
       onlyBlockedDestinations: String(filters.onlyBlockedDestinations),
+      sortBy: sort.key,
+      sortDesc: String(sort.desc),
       page: String(page),
       pageSize: String(PAGE_SIZE)
     })
@@ -97,7 +115,7 @@ export default function PaymentTriggers (): JSX.Element {
       }
     })()
     return () => { cancelled = true }
-  }, [filters, page, refreshCount])
+  }, [filters, sort, page, refreshCount])
 
   const updateFilters = useCallback((changes: Partial<AdminTriggerFilters>): void => {
     setError('')
@@ -156,6 +174,9 @@ export default function PaymentTriggers (): JSX.Element {
 
   const triggers = results?.triggers ?? []
   const totalCount = results?.totalCount ?? 0
+  useEffect(() => {
+    onBadge(results === undefined ? undefined : { text: results.totalCount.toLocaleString(), title: 'Triggers matching the current filters' })
+  }, [results?.totalCount])
   const pageCount = Math.max(1, Math.ceil(totalCount / PAGE_SIZE))
   const busy = loading || updating
   // A typed search that wasn't submitted would make bulk actions affect more triggers than expected
@@ -170,7 +191,6 @@ export default function PaymentTriggers (): JSX.Element {
   </>
 
   return <>
-    <h3>Payment Triggers</h3>
     <p className={style.sync_meta}>
       Disabling a trigger stops it, and its owner can&apos;t edit or delete it. Blocking an account stops all of its triggers and prevents new ones.
     </p>
@@ -234,12 +254,9 @@ export default function PaymentTriggers (): JSX.Element {
                 onChange={() => setSelectedIds(allSelected ? [] : triggers.map(t => t.id))}
               />
             </th>
-            <th>Created</th>
-            <th>Owner</th>
-            <th>Button</th>
-            <th>Target</th>
-            <th>Last run</th>
-            <th>Status</th>
+            {COLUMNS.map(({ key, title }) => (
+              <SortableTh key={key} sortKey={key} sort={sort} onSort={sort => { setPage(0); setSort(sort) }}>{title}</SortableTh>
+            ))}
           </tr>
         </thead>
         <tbody>

@@ -1,12 +1,9 @@
-.admin_ctn {
+.admin_header {
   display: flex;
-  flex-direction: column;
-}
-
-.admin_button {
-    margin-top: 20px;
-    width: fit-content;
-    align-self: flex-end;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .button {
@@ -20,8 +17,4 @@
   padding: 20px;
   border-radius: 5px;
   max-width: 600px;
-}
-
-.divisor {
-  margin: 3rem;
 }

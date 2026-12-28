@@ -2,7 +2,7 @@ import { RESPONSE_MESSAGES } from 'constants/index'
 import { fetchAdminTriggers, updateAdminTriggers } from 'services/adminTriggerService'
 import { isUserAdmin } from 'services/userService'
 import { setSession } from 'utils/setSession'
-import { parseAdminTriggerFilters, parseAdminTriggersUpdate, parseError } from 'utils/validators'
+import { parseAdminTriggerFilters, parseAdminTriggerSort, parseAdminTriggersUpdate, parseError } from 'utils/validators'
 import { log } from 'utils/logger'
 import { contextFromRequest } from 'utils/requestContext'
 import { withApiLog } from 'utils/apiLog'
@@ -35,7 +35,7 @@ const handler = async (req: any, res: any): Promise<void> => {
       res.status(400).json(RESPONSE_MESSAGES.PAGE_SIZE_AND_PAGE_SHOULD_BE_NUMBERS_400)
       return
     }
-    res.status(200).json(await fetchAdminTriggers(parseAdminTriggerFilters(req.query), page, pageSize))
+    res.status(200).json(await fetchAdminTriggers(parseAdminTriggerFilters(req.query), page, pageSize, parseAdminTriggerSort(req.query)))
   } catch (err: any) {
     const parsedErr = parseError(err)
     const known = [

@@ -32,6 +32,12 @@ const listed = async (query: any = {}): Promise<string[]> => {
   return triggers.map((t: any) => Object.keys(ids).find(name => ids[name] === t.id)).sort()
 }
 
+const sorted = async (sortBy: string, sortDesc: boolean, query: any = {}): Promise<string[]> => {
+  const res = await get({ ...query, sortBy, sortDesc: String(sortDesc) })
+  expect(res.statusCode).toBe(200)
+  return res._getJSONData().triggers.map((t: any) => Object.keys(ids).find(name => ids[name] === t.id))
+}
+
 const createTrigger = async (name: string, paybuttonId: string, data: any): Promise<void> => {
   ids[name] = (await prisma.paybuttonTrigger.create({ data: { paybuttonId, postURL: '', postData: '', ...data } })).id
 }
@@ -138,7 +144,51 @@ describe('GET /api/admin/triggers', () => {
     expect(new Set(pages.map(p => p.triggers[0].id)).size).toBe(3)
   })
 
-  it.each([{ status: 'x' }, { type: 'x' }, { onlyBlockedDestinations: 'x' }, { search: ['a'] }, { pageSize: '101' }, { page: '-1' }])(
+  it('sorts by the columns stored with the trigger, in both directions', async () => {
+    expect(await sorted('destination', false)).toEqual(['internalWebhook', 'goodWebhook', 'badEmail'])
+    expect(await sorted('destination', true)).toEqual(['badEmail', 'goodWebhook', 'internalWebhook'])
+
+    const { triggers } = (await get({ sortBy: 'button', sortDesc: 'false' }))._getJSONData()
+    const buttonNames: string[] = triggers.map((t: any) => t.buttonName)
+    expect(buttonNames).toEqual([...buttonNames].sort())
+    expect(new Set(buttonNames).size).toBe(2)
+  })
+
+  it('sorts by status, keeping active triggers apart from disabled and blocked ones', async () => {
+    await prisma.paybuttonTrigger.update({ where: { id: ids.badEmail }, data: { disabledAt: new Date() } })
+    await prisma.userProfile.update({ where: { id: GOOD }, data: { triggersDisabledAt: new Date() } })
+    expect(await sorted('status', false, { status: 'all' })).toEqual(['internalWebhook', 'badEmail', 'goodWebhook'])
+    expect(await sorted('status', true, { status: 'all' })).toEqual(['goodWebhook', 'badEmail', 'internalWebhook'])
+  })
+
+  it('sorts by owner email', async () => {
+    expect((await sorted('owner', false))[2]).toBe('goodWebhook')
+    expect((await sorted('owner', true))[0]).toBe('goodWebhook')
+  })
+
+  it('sorts by last run, with the triggers that never ran at the end of the most recent first', async () => {
+    await prisma.triggerLog.create({ data: { triggerId: ids.goodWebhook, isError: false, actionType: 'PostData', data: '{}' } })
+    try {
+      expect(await sorted('lastRun', true)).toEqual(['goodWebhook', 'internalWebhook', 'badEmail'])
+      expect(await sorted('lastRun', false)).toEqual(['badEmail', 'internalWebhook', 'goodWebhook'])
+    } finally {
+      await prisma.triggerLog.deleteMany({ where: { triggerId: ids.goodWebhook } })
+    }
+  })
+
+  it.each(['owner', 'lastRun', 'status'])('paginates when sorted by %s, without repeating or skipping triggers', async (sortBy) => {
+    const all = await sorted(sortBy, false)
+    const pages = await Promise.all([0, 1, 2].map(async page => await sorted(sortBy, false, { page, pageSize: 1 })))
+    expect(pages.flat()).toEqual(all)
+    expect([...all].sort()).toEqual(['badEmail', 'goodWebhook', 'internalWebhook'])
+  })
+
+  it('applies the filters when sorting', async () => {
+    expect(await sorted('lastRun', true, { type: 'webhook' })).toEqual(['internalWebhook', 'goodWebhook'])
+    expect(await sorted('owner', false, { searchField: 'owner', search: '@good.example' })).toEqual(['goodWebhook'])
+  })
+
+  it.each([{ status: 'x' }, { type: 'x' }, { onlyBlockedDestinations: 'x' }, { search: ['a'] }, { pageSize: '101' }, { page: '-1' }, { sortBy: 'x' }, { sortDesc: 'x' }])(
     'rejects invalid input: %p', async (query) => {
       expect((await get(query)).statusCode).toBe(400)
     })

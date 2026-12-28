@@ -53,12 +53,16 @@ const TableContainer = ({ columns, data, opts, ssr }: IProps): JSX.Element => {
           {headerGroups.map((headerGroup: any) => (
             <tr {...headerGroup.getHeaderGroupProps()}>
               {headerGroup.headers.map((column: any) => (
-                <th {...column.getHeaderProps({
-                  onClick: () => {
-                    const isDesc = sortBy[0]?.id === column.id ? !sortBy[0]?.desc : true;
-                    setSortBy([{ id: column.id, desc: isDesc }]);
-                  }
-                })}
+                <th {...column.getHeaderProps(column.disableSortBy === true
+                  ? {}
+                  : {
+                      'aria-sort': column.isSorted === true ? (column.isSortedDesc === true ? 'descending' : 'ascending') : 'none',
+                      style: { cursor: 'pointer' },
+                      onClick: () => {
+                        const isDesc = sortBy[0]?.id === column.id ? sortBy[0]?.desc !== true : true
+                        setSortBy([{ id: column.id, desc: isDesc }])
+                      }
+                    })}
               >
                 {column.render('Header')}
                 {generateSortingIndicator(column)}

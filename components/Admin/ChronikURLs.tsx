@@ -4,8 +4,7 @@ interface IProps {
   chronikUrls: Record<MainNetworkSlugsType, string[]>
 }
 export default function ChronikURLs ({ chronikUrls }: IProps): JSX.Element {
-  return <>
-  <h3>Chronik URLs</h3>
+  return (
   <div className="paybutton-table-ctn columns">
     <div>
       <h4>eCash</h4>
@@ -20,5 +19,5 @@ export default function ChronikURLs ({ chronikUrls }: IProps): JSX.Element {
       </ol>
     </div>
   </div>
-</>
+  )
 }
