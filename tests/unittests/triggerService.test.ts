@@ -21,7 +21,7 @@ import {
   retryTriggerPost
 } from 'services/triggerService'
 import { enqueueTriggerPostRetry } from 'jobs/triggerPostRetryQueue'
-import { RESPONSE_MESSAGES, TRIGGER_POST_MAX_ATTEMPTS } from 'constants/index'
+import { NEW_ACCOUNT_TRIGGER_DELAY_MS, RESPONSE_MESSAGES, TRIGGER_POST_MAX_ATTEMPTS } from 'constants/index'
 
 import { parseTriggerPostData } from 'utils/validators'
 import { fetchPaybuttonById as fetchPaybuttonByIdMock, fetchPaybuttonWithTriggers as fetchPaybuttonWithTriggersMock } from 'services/paybuttonService'
@@ -159,6 +159,7 @@ beforeEach((): void => {
   prisma.userProfile.findMany = prismaMock.userProfile.findMany
   prisma.userProfile.update = prismaMock.userProfile.update
   prisma.userProfile.updateMany = prismaMock.userProfile.updateMany
+  prisma.userProfile.findUnique = prismaMock.userProfile.findUnique
   prisma.userProfile.findUniqueOrThrow = prismaMock.userProfile.findUniqueOrThrow
   prisma.$transaction = prismaMock.$transaction
 
@@ -263,6 +264,7 @@ describe('create/update/delete trigger (soft-delete path)', () => {
     prismaMock.paybuttonTrigger.create.mockResolvedValue({ id: 'new', isEmailTrigger: true } as any)
     prismaMock.userProfile.findUniqueOrThrow.mockResolvedValue({ proUntil: null } as any)
     prismaMock.paybuttonTrigger.count.mockResolvedValue(1)
+    prismaMock.userProfile.findUnique.mockResolvedValue({ createdAt: new Date(0), proUntil: null } as any)
     const row = await createTrigger('pb-1', { userId: 'user-1', isEmailTrigger: true, emails: 'to@x.com' })
     expect(row.id).toBe('new')
     expect(prismaMock.paybuttonTrigger.create).toHaveBeenCalled()
@@ -270,12 +272,29 @@ describe('create/update/delete trigger (soft-delete path)', () => {
 
   it('createTrigger refuses triggers over the account limit', async () => {
     prismaMock.paybuttonTrigger.findMany.mockResolvedValue([] as any)
+    prismaMock.userProfile.findUnique.mockResolvedValue({ createdAt: new Date(0), proUntil: null } as any)
     prismaMock.userProfile.findUniqueOrThrow.mockResolvedValue({ proUntil: null } as any)
     prismaMock.paybuttonTrigger.count.mockResolvedValue(5)
     await expect(
       createTrigger('pb-1', { userId: 'user-1', isEmailTrigger: true, emails: 'to@x.com' })
     ).rejects.toThrow(RESPONSE_MESSAGES.LIMIT_TRIGGERS_PER_ACCOUNT_400.message)
     expect(prismaMock.paybuttonTrigger.create).not.toHaveBeenCalled()
+  })
+
+  it('createTrigger refuses triggers of new accounts, unless they are Pro', async () => {
+    const createdAt = new Date(Date.now() - NEW_ACCOUNT_TRIGGER_DELAY_MS + 60_000)
+    const input = { userId: 'user-1', isEmailTrigger: true, emails: 'to@x.com' }
+    prismaMock.paybuttonTrigger.findMany.mockResolvedValue([] as any)
+    prismaMock.paybuttonTrigger.create.mockResolvedValue({ id: 'new' } as any)
+
+    prismaMock.userProfile.findUniqueOrThrow.mockResolvedValue({ proUntil: null } as any)
+    prismaMock.paybuttonTrigger.count.mockResolvedValue(0)
+    prismaMock.userProfile.findUnique.mockResolvedValue({ createdAt, proUntil: null } as any)
+    await expect(createTrigger('pb-1', input)).rejects.toThrow(RESPONSE_MESSAGES.NEW_ACCOUNT_TRIGGERS_403.message)
+    expect(prismaMock.paybuttonTrigger.create).not.toHaveBeenCalled()
+
+    prismaMock.userProfile.findUnique.mockResolvedValue({ createdAt, proUntil: new Date(Date.now() + 60_000) } as any)
+    expect((await createTrigger('pb-1', input)).id).toBe('new')
   })
 
   it('updateTrigger -> empty params performs soft-delete', async () => {

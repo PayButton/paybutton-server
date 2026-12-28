@@ -1,3 +1,6 @@
+// Old enough to create payment triggers
+const seedUserCreatedAt = new Date('2022-05-10')
+
 export const createDevUsersRawQueryList = [
   'USE supertokens;',
 
@@ -24,7 +27,7 @@ export const createDevUsersRawQueryList = [
 export const devUserProfiles = [
   {
     id: 'dev-uid',
-    createdAt: new Date(),
+    createdAt: seedUserCreatedAt,
     publicKey: '',
     updatedAt: new Date(),
     isAdmin: true,
@@ -33,7 +36,7 @@ export const devUserProfiles = [
   },
   {
     id: 'dev2-uid',
-    createdAt: new Date(),
+    createdAt: seedUserCreatedAt,
     publicKey: '',
     updatedAt: new Date(),
     emailCredits: 19,
@@ -41,7 +44,7 @@ export const devUserProfiles = [
   },
   {
     id: 'dev3-uid',
-    createdAt: new Date(),
+    createdAt: seedUserCreatedAt,
     publicKey: '',
     updatedAt: new Date(),
     emailCredits: 100,
@@ -64,7 +67,7 @@ export const createAdminUserRawQueryList = [
 export const adminUserProfiles = [
   {
     id: '085211a0-215f-4f3f-bf07-68f55bb6c7ed',
-    createdAt: new Date(),
+    createdAt: seedUserCreatedAt,
     updatedAt: new Date(),
     isAdmin: true,
     publicKey: '',
