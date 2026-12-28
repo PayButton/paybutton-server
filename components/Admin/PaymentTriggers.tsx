@@ -30,6 +30,12 @@ interface Results {
   totalCount: number
 }
 
+const SEARCH_FIELDS: Record<AdminTriggerFilters['searchField'], { name: string, hint: string }> = {
+  owner: { name: 'Owner', hint: 'Email, email domain or user ID' },
+  button: { name: 'Button', hint: 'Part of the button name, or its full ID or link' },
+  destination: { name: 'Target URL or email', hint: 'Any part of the webhook URL or recipient email' }
+}
+
 type Action = AdminTriggersUpdateInput['action']
 type Target = AdminTriggersUpdateInput['target']
 
@@ -185,13 +191,11 @@ export default function PaymentTriggers (): JSX.Element {
       </label>
       <label>Search by
         <select value={filters.searchField} onChange={e => updateFilters({ searchField: e.target.value as AdminTriggerFilters['searchField'] })}>
-          <option value="owner">Owner</option>
-          <option value="destination">Destination</option>
-          <option value="button">Button name</option>
+          {Object.entries(SEARCH_FIELDS).map(([value, { name }]) => <option key={value} value={value}>{name}</option>)}
         </select>
       </label>
       <label className={style.trigger_search}>
-        {filters.searchField === 'owner' ? 'Email, email domain or user ID' : 'Contains'}
+        {SEARCH_FIELDS[filters.searchField].hint}
         <input type="search" value={searchInput} onChange={e => setSearchInput(e.target.value)} />
       </label>
       <button type="submit" className="button_main button_small">Search</button>
@@ -233,7 +237,7 @@ export default function PaymentTriggers (): JSX.Element {
             <th>Created</th>
             <th>Owner</th>
             <th>Button</th>
-            <th>Destination</th>
+            <th>Target</th>
             <th>Last run</th>
             <th>Status</th>
           </tr>
