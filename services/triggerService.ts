@@ -10,7 +10,7 @@ import { getTransactionValue } from './transactionService'
 import { AllPrices, QuoteValues, fetchNearestPricesForNetworkAndTimestamp, fetchPricesForNetworkAndTimestamp, flattenTimestamp } from './priceService'
 import { runAsyncInBatches, sortByAmountDesc } from 'utils/index'
 import { BlockedWebhookDestinationError, WebhookTimeoutError, postToWebhook } from 'utils/webhookRequest'
-import { UserTriggerCredits, getTriggerCreditsDayStart, refreshUsersTriggerCredits } from './userService'
+import { UserTriggerCredits, canUserCreateTriggers, fetchUserProfileFromId, getTriggerCreditsDayStart, refreshUsersTriggerCredits } from './userService'
 import { TriggerPostRetryJobData, enqueueTriggerPostRetry } from 'jobs/triggerPostRetryQueue'
 import { randomBytes } from 'crypto'
 
@@ -175,6 +175,10 @@ async function validateTriggerForPaybutton (paybuttonId: string, values: CreateP
     }
   } else if (postURL === '' || postData === '') {
     throw new Error(RESPONSE_MESSAGES.POST_URL_AND_DATA_MUST_BE_SET_TOGETHER_400.message)
+  }
+
+  if (!isUpdate && !canUserCreateTriggers(await fetchUserProfileFromId(userId))) {
+    throw new Error(RESPONSE_MESSAGES.NEW_ACCOUNT_TRIGGERS_403.message)
   }
 }
 

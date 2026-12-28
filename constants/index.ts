@@ -88,6 +88,7 @@ export const RESPONSE_MESSAGES = {
   INVALID_URL_400: { statusCode: 400, message: 'Invalid URL.' },
   INVALID_WEBSITE_URL_400: { statusCode: 400, message: 'Invalid website URL.' },
   POST_URL_AND_DATA_MUST_BE_SET_TOGETHER_400: { statusCode: 400, message: 'URL and post data must both be set.' },
+  NEW_ACCOUNT_TRIGGERS_403: { statusCode: 403, message: 'New accounts can add payment triggers 24 hours after signing up, or right away with Pro.' },
   MISSING_EMAIL_FOR_TRIGGER_400: { statusCode: 400, message: 'Missing email for the trigger.' },
   LIMIT_TRIGGERS_PER_BUTTON_400: { statusCode: 400, message: 'This paybutton already has a trigger of this type.' },
   LIMIT_TRIGGERS_PER_BUTTON_ADDRESSES_400: { statusCode: 400, message: 'This paybutton addresses already have a trigger of this type from another paybutton.' },
@@ -368,6 +369,9 @@ export const SLOW_ADDRESS_SYNC_LOG_THRESHOLD = 30_000
 // How many of the slowest addresses to list at the end of a startup sync.
 export const SLOWEST_ADDRESSES_TO_LOG = 10
 export const TX_BATCH_POLLING_DELAY = 500 // delay (ms) between polling for new batches of txs to commit to the DB
+
+// Makes throwaway accounts less useful for sending unwanted requests and emails
+export const NEW_ACCOUNT_TRIGGER_DELAY_MS = 24 * 60 * 60 * 1000
 
 export const TRIGGER_POST_CONCURRENCY = 100
 export const TRIGGER_EMAIL_CONCURRENCY = 100
