@@ -2410,7 +2410,12 @@ describe('startup sync of addresses with nothing new', () => {
       const { hash } = args.where.Transaction_hash_addressId_unique_constraint
       return storedTxs.find(t => t.hash === hash) ?? null
     }) as any)
-    jest.spyOn(prisma.transaction, 'count').mockResolvedValue(storedTxs.filter(t => t.orphaned !== true).length)
+    jest.spyOn(prisma.transaction, 'groupBy').mockImplementation((async () => {
+      const kept = storedTxs.filter(t => t.orphaned !== true)
+      return [true, false]
+        .map(confirmed => ({ confirmed, _count: { _all: kept.filter(t => t.confirmed === confirmed).length } }))
+        .filter(group => group._count._all > 0)
+    }) as any)
     return { client, history }
   }
   const stored = (hash: string, timestamp: number, confirmed = true, orphaned = false): any => ({ hash, timestamp, confirmed, orphaned })
@@ -2462,6 +2467,15 @@ describe('startup sync of addresses with nothing new', () => {
     )
 
     expect(await fetchedTxids(client)).toEqual(['seen-in-mempool', 'missed'])
+  })
+
+  it('fetches the txs when one was missed while a stored one left the mempool unnoticed', async () => {
+    const { client } = setup(
+      [confirmedTx('newest', lastSyncedTs), confirmedTx('missed', lastSyncedTs)],
+      [stored('newest', lastSyncedTs), stored('dropped-from-mempool', lastSyncedTs - 60, false)]
+    )
+
+    expect(await fetchedTxids(client)).toEqual(['newest', 'missed'])
   })
 
   it('fetches the txs when the newest one got confirmed since it was stored', async () => {

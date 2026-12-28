@@ -556,27 +556,29 @@ export class ChronikBlockchainClient {
    * Whether an address needs no sync, judging by chronik's newest tx for it and
    * its tx count. The newest tx being stored as chronik reports it doesn't prove
    * that nothing was missed (the websocket may have stored it while an earlier
-   * tx went unseen), so we must also hold as many txs as chronik does. An
-   * address we don't store every tx of never matches and is fetched in full.
+   * tx went unseen), so we must also hold as many txs as chronik does, all of
+   * them confirmed: a stored unconfirmed tx may have left the mempool unnoticed
+   * and would make up for a missed one in the count. An address we don't store
+   * every tx of never matches and is fetched in full.
    */
   private async isAddressAlreadySynced (address: Address, newestTx: Tx | undefined, numTxs: number): Promise<boolean> {
     if (newestTx === undefined) return numTxs === 0
+    if (newestTx.block === undefined) return false
     const stored = await prisma.transaction.findUnique({
       where: {
         Transaction_hash_addressId_unique_constraint: { hash: newestTx.txid, addressId: address.id }
       },
       select: { confirmed: true, orphaned: true, timestamp: true }
     })
-    if (
-      stored === null ||
-      stored.orphaned ||
-      stored.confirmed !== (newestTx.block !== undefined) ||
-      stored.timestamp !== Number(newestTx.block?.timestamp ?? newestTx.timeFirstSeen)
-    ) {
+    if (stored === null || stored.orphaned || !stored.confirmed || stored.timestamp !== newestTx.block.timestamp) {
       return false
     }
-    const storedCount = await prisma.transaction.count({ where: { addressId: address.id, orphaned: false } })
-    return storedCount === numTxs
+    const storedCounts = await prisma.transaction.groupBy({
+      by: ['confirmed'],
+      where: { addressId: address.id, orphaned: false },
+      _count: { _all: true }
+    })
+    return storedCounts.length === 1 && storedCounts[0].confirmed && storedCounts[0]._count._all === numTxs
   }
 
   private logSyncTimings (
