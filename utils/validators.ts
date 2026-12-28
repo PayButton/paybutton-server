@@ -614,3 +614,62 @@ export const parseCreatePaymentIdPOSTRequest = function (params: CreatePaymentId
     amount: params.amount === '' ? undefined : params.amount
   }
 }
+
+const ADMIN_TRIGGER_STATUSES = ['active', 'disabled', 'all'] as const
+const ADMIN_TRIGGER_TYPES = ['all', 'webhook', 'email'] as const
+const ADMIN_TRIGGER_SEARCH_FIELDS = ['owner', 'destination', 'button'] as const
+const ADMIN_TRIGGER_ACTIONS = ['disable', 'enable'] as const
+const ADMIN_TRIGGER_TARGETS = ['triggers', 'accounts'] as const
+
+export interface AdminTriggerFilters {
+  status: typeof ADMIN_TRIGGER_STATUSES[number]
+  type: typeof ADMIN_TRIGGER_TYPES[number]
+  searchField: typeof ADMIN_TRIGGER_SEARCH_FIELDS[number]
+  search: string
+  onlyBlockedDestinations: boolean
+}
+
+export type AdminTriggersUpdateInput = {
+  action: typeof ADMIN_TRIGGER_ACTIONS[number]
+  target: typeof ADMIN_TRIGGER_TARGETS[number]
+} & (
+  { triggerIds: string[] } |
+  { filters: AdminTriggerFilters, expectedCount: number }
+)
+
+function parseOption<T extends string> (value: unknown, options: readonly T[], defaultValue?: T): T {
+  const option = options.find(o => o === (value ?? defaultValue))
+  if (option === undefined) throw new Error(RESPONSE_MESSAGES.INVALID_INPUT_400.message)
+  return option
+}
+
+// Also used with query strings, where booleans arrive as text. Anything invalid
+// is rejected instead of ignored, as that would match more triggers than asked.
+export const parseAdminTriggerFilters = function (params: any): AdminTriggerFilters {
+  const search = params?.search ?? ''
+  if (typeof search !== 'string') throw new Error(RESPONSE_MESSAGES.INVALID_INPUT_400.message)
+  return {
+    status: parseOption(params?.status, ADMIN_TRIGGER_STATUSES, 'active'),
+    type: parseOption(params?.type, ADMIN_TRIGGER_TYPES, 'all'),
+    searchField: parseOption(params?.searchField, ADMIN_TRIGGER_SEARCH_FIELDS, 'owner'),
+    search: search.trim(),
+    onlyBlockedDestinations: parseOption(String(params?.onlyBlockedDestinations ?? false), ['true', 'false']) === 'true'
+  }
+}
+
+export const parseAdminTriggersUpdate = function (params: any): AdminTriggersUpdateInput {
+  const action = parseOption(params?.action, ADMIN_TRIGGER_ACTIONS)
+  const target = parseOption(params?.target, ADMIN_TRIGGER_TARGETS)
+  const { triggerIds, filters, expectedCount } = params
+  if (triggerIds !== undefined) {
+    if (
+      filters !== undefined || !Array.isArray(triggerIds) || triggerIds.length === 0 ||
+      !triggerIds.every(id => typeof id === 'string')
+    ) throw new Error(RESPONSE_MESSAGES.INVALID_INPUT_400.message)
+    return { action, target, triggerIds }
+  }
+  if (typeof filters !== 'object' || filters === null || !Number.isInteger(expectedCount)) {
+    throw new Error(RESPONSE_MESSAGES.INVALID_INPUT_400.message)
+  }
+  return { action, target, filters: parseAdminTriggerFilters(filters), expectedCount }
+}
