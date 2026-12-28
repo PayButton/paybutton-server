@@ -548,6 +548,26 @@ export class ChronikBlockchainClient {
     return txsPage.txs
   }
 
+  /**
+   * Whether an address needs no sync, judging by the newest tx chronik has for
+   * it (`newestTx`, undefined if it has none). History is newest first, so
+   * anything that arrived or got confirmed since the last sync shows up there:
+   * the address is up to date if that tx is older than the last sync, or is
+   * stored exactly as chronik reports it.
+   */
+  private async isNewestTxAlreadySynced (address: Address, newestTx: Tx | undefined, lastSyncedTimestampSeconds: number): Promise<boolean> {
+    if (newestTx === undefined) return true
+    const newestTs = Number(newestTx.block?.timestamp ?? newestTx.timeFirstSeen)
+    if (newestTs < lastSyncedTimestampSeconds) return true
+    const stored = await prisma.transaction.findUnique({
+      where: {
+        Transaction_hash_addressId_unique_constraint: { hash: newestTx.txid, addressId: address.id }
+      },
+      select: { confirmed: true, orphaned: true }
+    })
+    return stored !== null && !stored.orphaned && stored.confirmed === (newestTx.block !== undefined)
+  }
+
   private logSyncTimings (
     logPrefix: string,
     startedAt: number,
@@ -664,6 +684,24 @@ export class ChronikBlockchainClient {
       let pagesFetched = 0
 
       try {
+        // Most addresses have nothing new on a restart, and a full page costs
+        // chronik (and the wire) ~200x what is needed to find that out.
+        if (lastSyncedTimestampSeconds > 0) {
+          const probeStartedAt = Date.now()
+          let newestTxs: Tx[] | undefined
+          try {
+            newestTxs = await this.getPaginatedTxs(address.address, 0, 1)
+            pagesFetched++
+          } catch (err: any) {
+            // The full fetch below reports the failure if it persists.
+          } finally {
+            chronikMs += Date.now() - probeStartedAt
+          }
+          if (newestTxs !== undefined && await this.isNewestTxAlreadySynced(address, newestTxs[0], lastSyncedTimestampSeconds)) {
+            hasReachedStoppingCondition = true
+          }
+        }
+
         while (!hasReachedStoppingCondition) {
           await waitWhilePaused()
 
