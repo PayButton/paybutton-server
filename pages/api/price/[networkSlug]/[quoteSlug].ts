@@ -5,12 +5,13 @@ import { parseError } from 'utils/validators'
 import { RESPONSE_MESSAGES, SupportedQuotesType, SUPPORTED_QUOTES } from 'constants/index'
 import Cors from 'cors'
 import { runMiddleware } from 'utils/index'
+import { withApiLog } from 'utils/apiLog'
 
 const cors = Cors({
   methods: ['GET', 'HEAD']
 })
 
-export default async (req: NextApiRequest, res: NextApiResponse): Promise<void> => {
+const handler = async (req: NextApiRequest, res: NextApiResponse): Promise<void> => {
   await runMiddleware(req, res, cors)
   if (req.method === 'GET') {
     const networkSlug = req.query.networkSlug as string
@@ -49,3 +50,5 @@ export default async (req: NextApiRequest, res: NextApiResponse): Promise<void> 
     }
   }
 }
+
+export default withApiLog(handler)

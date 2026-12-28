@@ -3,10 +3,13 @@ import { fetchAdminTriggers, updateAdminTriggers } from 'services/adminTriggerSe
 import { isUserAdmin } from 'services/userService'
 import { setSession } from 'utils/setSession'
 import { parseAdminTriggerFilters, parseAdminTriggersUpdate, parseError } from 'utils/validators'
+import { log } from 'utils/logger'
+import { contextFromRequest } from 'utils/requestContext'
+import { withApiLog } from 'utils/apiLog'
 
 const MAX_PAGE_SIZE = 100
 
-export default async (req: any, res: any): Promise<void> => {
+const handler = async (req: any, res: any): Promise<void> => {
   await setSession(req, res)
   if (req.method !== 'GET' && req.method !== 'POST') {
     res.status(405).json({ statusCode: 405, message: 'method not allowed' })
@@ -15,6 +18,10 @@ export default async (req: any, res: any): Promise<void> => {
   try {
     const { userId } = req.session
     if (!await isUserAdmin(userId)) {
+      log.security('admin.access_denied', 'Non-admin attempted admin trigger access', {
+        ...contextFromRequest(req),
+        userId
+      })
       res.status(403).json({ statusCode: 403, message: 'unauthorised' })
       return
     }
@@ -40,3 +47,5 @@ export default async (req: any, res: any): Promise<void> => {
     res.status(known?.statusCode ?? 500).json(known ?? { statusCode: 500, message: parsedErr.message })
   }
 }
+
+export default withApiLog(handler)

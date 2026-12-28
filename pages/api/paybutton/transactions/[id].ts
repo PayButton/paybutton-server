@@ -3,8 +3,9 @@ import { fetchTransactionsByPaybuttonIdWithPagination } from 'services/transacti
 import * as paybuttonService from 'services/paybuttonService'
 import { setSession } from 'utils/setSession'
 import { parseError } from 'utils/validators'
+import { withApiLog } from 'utils/apiLog'
 
-export default async (req: any, res: any): Promise<void> => {
+const handler = async (req: any, res: any): Promise<void> => {
   if (req.method === 'GET') {
     await setSession(req, res)
     const userId = req.session.userId
@@ -47,3 +48,5 @@ export default async (req: any, res: any): Promise<void> => {
     res.status(405).json(RESPONSE_MESSAGES.METHOD_NOT_ALLOWED_405)
   }
 }
+
+export default withApiLog(handler)

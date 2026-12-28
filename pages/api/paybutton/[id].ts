@@ -4,8 +4,9 @@ import { RESPONSE_MESSAGES } from 'constants/index'
 import { setSession } from 'utils/setSession'
 import { fetchAddressesArray } from 'services/addressService'
 import { multiBlockchainClient } from 'services/chronikService'
+import { withApiLog } from 'utils/apiLog'
 
-export default async (
+const handler = async (
   req: any,
   res: any
 ): Promise<void> => {
@@ -91,3 +92,5 @@ export default async (
     }
   }
 }
+
+export default withApiLog(handler)

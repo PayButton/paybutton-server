@@ -1,8 +1,9 @@
 import * as paybuttonService from 'services/paybuttonService'
 import { RESPONSE_MESSAGES } from 'constants/index'
 import { setSession } from 'utils/setSession'
+import { withApiLog } from 'utils/apiLog'
 
-export default async (req: any, res: any): Promise<void> => {
+const handler = async (req: any, res: any): Promise<void> => {
   if (req.method === 'GET') {
     await setSession(req, res)
     const userId: string | undefined = req.session?.userId
@@ -21,3 +22,5 @@ export default async (req: any, res: any): Promise<void> => {
     }
   }
 }
+
+export default withApiLog(handler)

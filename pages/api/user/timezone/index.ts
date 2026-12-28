@@ -3,8 +3,9 @@ import * as userService from 'services/userService'
 import { parseUpdateUserTimezonePUTRequest } from 'utils/validators'
 import { clearDashboardCache } from 'redis/dashboardCache'
 import { RESPONSE_MESSAGES } from 'constants/index'
+import { withApiLog } from 'utils/apiLog'
 
-export default async (
+const handler = async (
   req: any,
   res: any
 ): Promise<void> => {
@@ -25,3 +26,5 @@ export default async (
     res.status(200).json(user)
   }
 }
+
+export default withApiLog(handler)

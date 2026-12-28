@@ -1,8 +1,9 @@
 import { NextApiResponse, NextApiRequest } from 'next/types'
 import { multiBlockchainClient } from 'services/chronikService'
 import { RESPONSE_MESSAGES } from 'constants/index'
+import { withApiLog } from 'utils/apiLog'
 
-export default async (req: NextApiRequest, res: NextApiResponse): Promise<void> => {
+const handler = async (req: NextApiRequest, res: NextApiResponse): Promise<void> => {
   if (req.method === 'GET') {
     const transactionId = req.query.transactionId as string
     const networkSlug = req.query.networkSlug as string
@@ -29,3 +30,5 @@ export default async (req: NextApiRequest, res: NextApiResponse): Promise<void> 
     }
   }
 }
+
+export default withApiLog(handler)

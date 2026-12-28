@@ -2,8 +2,9 @@ import { NextApiRequest, NextApiResponse } from 'next'
 import { fetchTxCountByAddressString } from 'services/transactionService'
 import { RESPONSE_MESSAGES } from 'constants/index'
 import { parseAddress } from 'utils/validators'
+import { withApiLog } from 'utils/apiLog'
 
-export default async (req: NextApiRequest, res: NextApiResponse): Promise<void> => {
+const handler = async (req: NextApiRequest, res: NextApiResponse): Promise<void> => {
   if (req.method === 'GET') {
     try {
       if (req.query.address === '' || req.query.address === undefined) {
@@ -29,3 +30,5 @@ export default async (req: NextApiRequest, res: NextApiResponse): Promise<void> 
     }
   }
 }
+
+export default withApiLog(handler)

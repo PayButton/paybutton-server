@@ -6,6 +6,9 @@ import { DisconnectReason, Server, Socket } from 'socket.io'
 import { RESPONSE_MESSAGES, SOCKET_MESSAGES } from '../constants/index'
 import { createSideshiftShift } from 'services/sideshiftService'
 import { getSideshiftCoinsInfo, getSideshiftPairRate, postSideshiftQuote, postSideshiftShift } from './sideshift'
+import { log, setLogService } from 'utils/logger'
+
+setLogService('ws')
 
 // Configure server
 const app = express()
@@ -103,7 +106,11 @@ const broadcastNs = io.of('/broadcast')
 const broadcastRouteConnection = (socket: Socket): void => {
   const key = socket.handshake.query.key
   if (key !== process.env.WS_AUTH_KEY) {
-    console.error(RESPONSE_MESSAGES.UNAUTHORIZED_403)
+    log.security('ws.unauthorized', 'Broadcast websocket connection rejected', {
+      ip: socket.handshake.address,
+      forwardedFor: socket.handshake.headers['x-forwarded-for'],
+      socketId: socket.id
+    })
     socket.disconnect(true)
     return
   }
@@ -158,12 +165,12 @@ addressesNs.on('connection', addressRouteConnection)
 broadcastNs.on('connection', broadcastRouteConnection)
 altpaymentNs.on('connection', altpaymentRouteConnection)
 httpServer.listen(5000, () => {
-  console.log('WS service listening')
+  log.info('process.start', 'WS service listening', { pid: process.pid, port: 5000 })
 })
 
 const shutdown = (): void => {
   console.log('Shutting down gracefully...')
-  io.close(() => {
+  void io.close(() => {
     console.log('WebSocket server closed.')
     httpServer.close(() => {
       console.log('HTTP server closed.')

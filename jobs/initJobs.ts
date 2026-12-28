@@ -3,10 +3,14 @@ import { Queue } from 'bullmq'
 import { redisBullMQ } from 'redis/clientInstance'
 import EventEmitter from 'events'
 import { syncCurrentPricesWorker, syncBlockchainAndPricesWorker, cleanupClientPaymentsWorker, linkUnpricedTransactionsWorker, rebuildPaymentSummariesWorker, triggerPostRetriesWorker, verifyUnconfirmedTransactionsWorker } from './workers'
+import { log, setLogService } from 'utils/logger'
+
+setLogService('jobs')
 
 EventEmitter.defaultMaxListeners = 20
 
 const main = async (): Promise<void> => {
+  log.info('process.start', 'Jobs process starting', { pid: process.pid })
   // --- force fresh start ---
   const pricesQueue = new Queue('pricesSync', { connection: redisBullMQ })
   const blockchainQueue = new Queue('blockchainSync', { connection: redisBullMQ })

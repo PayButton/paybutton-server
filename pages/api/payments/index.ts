@@ -2,8 +2,9 @@ import { fetchAllPaymentsByUserIdWithPagination } from 'services/transactionServ
 import { fetchUserProfileFromId } from 'services/userService'
 import { setSession } from 'utils/setSession'
 import { RESPONSE_MESSAGES, TX_PAGE_SIZE_LIMIT, DEFAULT_TX_PAGE_SIZE } from 'constants/index'
+import { withApiLog } from 'utils/apiLog'
 
-export default async (req: any, res: any): Promise<void> => {
+const handler = async (req: any, res: any): Promise<void> => {
   if (req.method === 'GET') {
     await setSession(req, res)
     const userId = req.session.userId
@@ -71,3 +72,5 @@ export default async (req: any, res: any): Promise<void> => {
     res.status(200).json(resJSON)
   }
 }
+
+export default withApiLog(handler)

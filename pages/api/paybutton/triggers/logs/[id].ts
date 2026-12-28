@@ -3,8 +3,9 @@ import { RESPONSE_MESSAGES } from 'constants/index'
 import { parseError } from 'utils/validators'
 import { fetchPaybuttonById } from 'services/paybuttonService'
 import { fetchTriggerLogsForPaybutton, TriggerLogActionType } from 'services/triggerService'
+import { withApiLog } from 'utils/apiLog'
 
-export default async function handler (req: any, res: any): Promise<void> {
+async function handler (req: any, res: any): Promise<void> {
   if (req.method !== 'GET') {
     res.status(405).json({ message: 'Method Not Allowed' })
     return
@@ -69,3 +70,5 @@ export default async function handler (req: any, res: any): Promise<void> {
     }
   }
 }
+
+export default withApiLog(handler)

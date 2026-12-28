@@ -1,8 +1,9 @@
 import { setSession } from 'utils/setSession'
 import * as userService from 'services/userService'
 import { parseUpdatePUTRequest, parseUpdateCsvRowCollapsingPUTRequest } from 'utils/validators'
+import { withApiLog } from 'utils/apiLog'
 
-export default async (
+const handler = async (
   req: any,
   res: any
 ): Promise<void> => {
@@ -25,3 +26,5 @@ export default async (
     res.status(200).json(user)
   }
 }
+
+export default withApiLog(handler)

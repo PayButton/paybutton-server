@@ -9,8 +9,9 @@ import { downloadTxsFile, isNetworkValid } from 'utils/files'
 import { setSession } from 'utils/setSession'
 import { fetchUserProfileFromId } from 'services/userService'
 import { fetchAllPaymentsByUserId } from 'services/transactionService'
+import { withApiLog } from 'utils/apiLog'
 
-export default async (req: any, res: any): Promise<void> => {
+const handler = async (req: any, res: any): Promise<void> => {
   try {
     if (req.method !== 'GET') {
       throw new Error(RESPONSE_MESSAGES.METHOD_NOT_ALLOWED_405.message)
@@ -78,3 +79,5 @@ export default async (req: any, res: any): Promise<void> => {
     }
   }
 }
+
+export default withApiLog(handler)

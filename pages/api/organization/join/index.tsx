@@ -3,8 +3,9 @@ import { parseJoinOrganizationPOSTRequest } from 'utils/validators'
 import { fetchUserProfileFromId } from 'services/userService'
 import { joinOrganization } from 'services/organizationService'
 import { RESPONSE_MESSAGES } from 'constants/index'
+import { withApiLog } from 'utils/apiLog'
 
-export default async (
+const handler = async (
   req: any,
   res: any
 ): Promise<void> => {
@@ -56,3 +57,5 @@ export default async (
     }
   }
 }
+
+export default withApiLog(handler)

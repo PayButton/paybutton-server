@@ -1,7 +1,8 @@
 import { setSession } from 'utils/setSession'
 import * as userService from 'services/userService'
+import { withApiLog } from 'utils/apiLog'
 
-export default async (
+const handler = async (
   req: any,
   res: any
 ): Promise<void> => {
@@ -12,3 +13,5 @@ export default async (
     res.status(200).json({ success: true })
   }
 }
+
+export default withApiLog(handler)
