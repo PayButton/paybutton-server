@@ -143,8 +143,6 @@ function buildOrderBy (sortBy: AdminTriggerSort['sortBy'], dir: Prisma.SortOrder
   switch (sortBy) {
     case 'button':
       return [{ paybutton: { name: dir } }]
-    case 'destination':
-      return [{ isEmailTrigger: dir }, { postURL: dir }, { emails: dir }]
     case 'status':
       // Nulls sort first, which groups the triggers as active, disabled, then account blocked
       return [{ paybutton: { user: { triggersDisabledAt: dir } } }, { disabledAt: dir }]
@@ -153,25 +151,39 @@ function buildOrderBy (sortBy: AdminTriggerSort['sortBy'], dir: Prisma.SortOrder
   }
 }
 
+const IN_MEMORY_SORTS: Array<AdminTriggerSort['sortBy']> = ['owner', 'destination', 'lastRun']
+
 /**
- * For the columns whose values aren't in the triggers table: sorts the ids of
+ * For the columns whose values the database can't order by: sorts the ids of
  * every matching trigger in memory, to then load only the ones of the page.
+ * Also returns the owner emails if they had to be fetched, as fetching them
+ * again could give other results than the ones the triggers were sorted by.
  */
 async function fetchPageSortedInMemory (
   where: Prisma.PaybuttonTriggerWhereInput,
   { sortBy, sortDesc }: AdminTriggerSort,
   skip: number,
   take: number
-): Promise<TriggerWithOwner[]> {
+): Promise<{ triggers: TriggerWithOwner[], emails?: Map<string, string> }> {
   const matching = await prisma.paybuttonTrigger.findMany({
     where,
-    select: { id: true, paybutton: { select: { providerUserId: true } } }
+    select: {
+      id: true,
+      isEmailTrigger: true,
+      postURL: sortBy === 'destination',
+      emails: sortBy === 'destination',
+      paybutton: { select: { providerUserId: true } }
+    }
   })
   const sortKeys = new Map<string, string | number>()
+  let emails: Map<string, string> | undefined
   if (sortBy === 'owner') {
-    const emails = await fetchOwnerEmails(matching.map(t => t.paybutton.providerUserId))
+    emails = await fetchOwnerEmails(matching.map(t => t.paybutton.providerUserId))
     // The table shows the id of the owners whose email is unknown
     for (const t of matching) sortKeys.set(t.id, (emails.get(t.paybutton.providerUserId) ?? t.paybutton.providerUserId).toLowerCase())
+  } else if (sortBy === 'destination') {
+    // Email triggers can have a URL too, which isn't the one shown. Webhooks come before emails.
+    for (const t of matching) sortKeys.set(t.id, (t.isEmailTrigger ? `1${t.emails}` : `0${t.postURL}`).toLowerCase())
   } else {
     const lastLogs = await prisma.triggerLog.groupBy({ by: ['triggerId'], where: { trigger: where }, _max: { id: true } })
     const lastLogIds = new Map(lastLogs.map(l => [l.triggerId, l._max.id]))
@@ -189,7 +201,7 @@ async function fetchPageSortedInMemory (
     })
     .slice(skip, skip + take)
   const triggers = await prisma.paybuttonTrigger.findMany({ where: { id: { in: pageIds } }, include: TRIGGER_INCLUDE })
-  return pageIds.flatMap(id => triggers.find(t => t.id === id) ?? [])
+  return { triggers: pageIds.flatMap(id => triggers.find(t => t.id === id) ?? []), emails }
 }
 
 export async function fetchAdminTriggers (
@@ -201,8 +213,8 @@ export async function fetchAdminTriggers (
   const where = await buildWhere(filters)
   const dir = sort.sortDesc ? 'desc' : 'asc'
   const skip = page * pageSize
-  const [triggers, totalCount] = await Promise.all([
-    sort.sortBy === 'owner' || sort.sortBy === 'lastRun'
+  const [{ triggers, emails: sortedEmails }, totalCount] = await Promise.all([
+    IN_MEMORY_SORTS.includes(sort.sortBy)
       ? fetchPageSortedInMemory(where, sort, skip, pageSize)
       : prisma.paybuttonTrigger.findMany({
         where,
@@ -211,12 +223,12 @@ export async function fetchAdminTriggers (
         orderBy: [...buildOrderBy(sort.sortBy, dir), { id: dir }],
         skip,
         take: pageSize
-      }),
+      }).then(triggers => ({ triggers, emails: undefined })),
     prisma.paybuttonTrigger.count({ where })
   ])
   // One query per trigger: a nested `logs: { take: 1 }` can make Prisma load every log
   const [emails, lastRuns] = await Promise.all([
-    fetchOwnerEmails(triggers.map(t => t.paybutton.user.id)),
+    sortedEmails ?? fetchOwnerEmails(triggers.map(t => t.paybutton.user.id)),
     Promise.all(triggers.map(async t => await fetchLastRun(t.id)))
   ])
 

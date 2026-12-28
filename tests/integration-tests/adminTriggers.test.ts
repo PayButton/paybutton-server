@@ -154,6 +154,26 @@ describe('GET /api/admin/triggers', () => {
     expect(new Set(buttonNames).size).toBe(2)
   })
 
+  it('sorts email triggers by their emails, even if they have a URL too', async () => {
+    await prisma.paybuttonTrigger.update({ where: { id: ids.badEmail }, data: { postURL: 'https://z.example' } })
+    await createTrigger('otherEmail', badPaybuttonId, { isEmailTrigger: true, postURL: 'https://a.example', emails: 'z@other.example' })
+    try {
+      expect(await sorted('destination', false, { type: 'email' })).toEqual(['badEmail', 'otherEmail'])
+      expect(await sorted('destination', true, { type: 'email' })).toEqual(['otherEmail', 'badEmail'])
+    } finally {
+      await prisma.paybuttonTrigger.delete({ where: { id: ids.otherEmail } })
+      await prisma.paybuttonTrigger.update({ where: { id: ids.badEmail }, data: { postURL: '' } })
+      delete ids.otherEmail // eslint-disable-line @typescript-eslint/no-dynamic-delete
+    }
+  })
+
+  it('shows the owners that the triggers were sorted by, if looking one up fails once', async () => {
+    jest.mocked(supertokensNode.getUser).mockRejectedValueOnce(new Error('down'))
+    const { triggers } = (await get({ sortBy: 'owner', sortDesc: 'false' }))._getJSONData()
+    const shown: string[] = triggers.map((t: any) => (t.owner.email ?? t.owner.id).toLowerCase())
+    expect(shown).toEqual([...shown].sort())
+  })
+
   it('sorts by status, keeping active triggers apart from disabled and blocked ones', async () => {
     await prisma.paybuttonTrigger.update({ where: { id: ids.badEmail }, data: { disabledAt: new Date() } })
     await prisma.userProfile.update({ where: { id: GOOD }, data: { triggersDisabledAt: new Date() } })
@@ -176,7 +196,7 @@ describe('GET /api/admin/triggers', () => {
     }
   })
 
-  it.each(['owner', 'lastRun', 'status'])('paginates when sorted by %s, without repeating or skipping triggers', async (sortBy) => {
+  it.each(['owner', 'destination', 'lastRun', 'status'])('paginates when sorted by %s, without repeating or skipping triggers', async (sortBy) => {
     const all = await sorted(sortBy, false)
     const pages = await Promise.all([0, 1, 2].map(async page => await sorted(sortBy, false, { page, pageSize: 1 })))
     expect(pages.flat()).toEqual(all)

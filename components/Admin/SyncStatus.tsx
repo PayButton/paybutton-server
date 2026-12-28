@@ -115,12 +115,14 @@ export default function SyncStatus ({ onBadge }: IProps): JSX.Element {
   const stalled = job?.status === 'running' && now - job.updatedAt > JOB_STALLED_AFTER_MS
   const jobState = job === null ? undefined : stalled ? 'stalled' : job.status
   useEffect(() => {
+    // The error message isn't visible from the other tabs, where the last known state would look current
+    if (error !== undefined) return onBadge({ text: 'Unavailable', tone: 'error', title: error })
     if (jobState === undefined) return onBadge(undefined)
     onBadge({
       text: jobState.charAt(0).toUpperCase() + jobState.slice(1),
       tone: jobState === 'running' ? 'running' : jobState === 'completed' ? 'ok' : 'error'
     })
-  }, [jobState])
+  }, [jobState, error])
 
   if (data === undefined) {
     return <p>{error !== undefined ? `Failed to load sync status: ${error}` : 'Loading…'}</p>
