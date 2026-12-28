@@ -145,6 +145,8 @@ beforeEach((): void => {
   prisma.paybuttonTrigger.update = prismaMock.paybuttonTrigger.update
   prisma.paybuttonTrigger.updateMany = prismaMock.paybuttonTrigger.updateMany
   prisma.paybuttonTrigger.create = prismaMock.paybuttonTrigger.create
+  prisma.paybuttonTrigger.findFirst = prismaMock.paybuttonTrigger.findFirst
+  prismaMock.paybuttonTrigger.findFirst.mockResolvedValue(null)
   prisma.paybuttonTrigger.count = prismaMock.paybuttonTrigger.count
   prisma.$queryRaw = prismaMock.$queryRaw
   prismaMock.paybuttonTrigger.updateMany.mockResolvedValue({ count: 1 } as any)
