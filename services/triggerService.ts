@@ -110,6 +110,14 @@ export const fetchTriggerLogsForPaybutton = async ({
   return { data, totalCount }
 }
 
+// Deleting a disabled trigger is not allowed either: the owner could then
+// create the same one again.
+function assertTriggerNotDisabled (triggers: PaybuttonTrigger[], triggerId: string): void {
+  if (triggers.find(t => t.id === triggerId)?.disabledAt != null) {
+    throw new Error(RESPONSE_MESSAGES.TRIGGER_DISABLED_403.message)
+  }
+}
+
 async function validateTriggerForPaybutton (paybuttonId: string, values: CreatePaybuttonTriggerInput | UpdatePaybuttonTriggerInput): Promise<void> {
   const postURL = values.postURL ?? ''
   const postData = values.postData ?? ''
@@ -128,6 +136,11 @@ async function validateTriggerForPaybutton (paybuttonId: string, values: CreateP
     if (!paybutton.triggers.map(t => t.id).includes(values.triggerId)) {
       throw new Error(RESPONSE_MESSAGES.INVALID_RESOURCE_UPDATE_400.message)
     }
+    assertTriggerNotDisabled(paybutton.triggers, values.triggerId)
+  }
+  const owner = await prisma.userProfile.findUnique({ where: { id: userId }, select: { triggersDisabledAt: true } })
+  if (owner?.triggersDisabledAt != null) {
+    throw new Error(RESPONSE_MESSAGES.USER_TRIGGERS_DISABLED_403.message)
   }
 
   const paybuttonEmailTriggers = paybutton.triggers.filter(t => t.isEmailTrigger && t.deletedAt === null)
@@ -191,6 +204,7 @@ export async function deleteTrigger (paybuttonId: string, values: DeletePaybutto
   if (!paybutton.triggers.map(t => t.id).includes(values.triggerId)) {
     throw new Error(RESPONSE_MESSAGES.INVALID_RESOURCE_UPDATE_400.message)
   }
+  assertTriggerNotDisabled(paybutton.triggers, values.triggerId)
   return await prisma.paybuttonTrigger.update({
     where: {
       id: values.triggerId
@@ -315,9 +329,13 @@ async function fetchTriggersGroupedByAddress (addresses: string[]): Promise<Map<
               }
             }
           }
+        },
+        user: {
+          triggersDisabledAt: null
         }
       },
-      deletedAt: null
+      deletedAt: null,
+      disabledAt: null
     },
     include: triggerWithPaybuttonAndUserInclude
   })
@@ -447,18 +465,23 @@ export async function scheduleTriggerPostRetries (retries: TriggerPostRetryJobDa
  * Makes one retry of a failed payment trigger POST request, posting exactly what
  * the first attempt posted, logs it with its attempt number and, if it failed
  * for a reason that may be temporary, schedules the next one.
- * Retries don't use credits. A retry of a trigger that was deleted or whose URL
- * or data changed since the first attempt is dropped.
+ * Retries don't use credits. A retry of a trigger that was deleted, disabled or
+ * whose URL or data changed since the first attempt is dropped.
  */
 export async function retryTriggerPost (retry: TriggerPostRetryJobData): Promise<void> {
-  const trigger = await prisma.paybuttonTrigger.findUnique({ where: { id: retry.triggerId } })
+  const trigger = await prisma.paybuttonTrigger.findUnique({
+    where: { id: retry.triggerId },
+    include: { paybutton: { select: { user: { select: { triggersDisabledAt: true } } } } }
+  })
   if (
     trigger === null ||
     trigger.deletedAt !== null ||
+    trigger.disabledAt != null ||
+    trigger.paybutton.user.triggersDisabledAt != null ||
     trigger.postURL !== retry.postURL ||
     trigger.postData !== retry.postData
   ) {
-    console.log(`[TRIGGER RETRY]: trigger ${retry.triggerId} was deleted or changed, dropping attempt ${retry.attempt}`)
+    console.log(`[TRIGGER RETRY]: trigger ${retry.triggerId} was deleted, disabled or changed, dropping attempt ${retry.attempt}`)
     return
   }
 
