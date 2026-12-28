@@ -532,7 +532,7 @@ export class ChronikBlockchainClient {
     }
   }
 
-  public async getPaginatedTxs (addressString: string, page: number, pageSize: number): Promise<Tx[]> {
+  private async getHistoryPage (addressString: string, page: number, pageSize: number): Promise<{ txs: Tx[], numTxs: number }> {
     const { type, hash160 } = toHash160(addressString)
     const txsPage = await this.chronikCallWithRetry(
       `script history ${addressString} page ${page}`,
@@ -545,27 +545,38 @@ export class ChronikBlockchainClient {
       throw new Error(`Address ${addressString} has too many txs to sync (${txsPage.numTxs} > ${MAX_TXS_PER_ADDRESS}).`)
     }
 
-    return txsPage.txs
+    return { txs: txsPage.txs, numTxs: txsPage.numTxs }
+  }
+
+  public async getPaginatedTxs (addressString: string, page: number, pageSize: number): Promise<Tx[]> {
+    return (await this.getHistoryPage(addressString, page, pageSize)).txs
   }
 
   /**
-   * Whether an address needs no sync, judging by the newest tx chronik has for
-   * it (`newestTx`, undefined if it has none). History is newest first, so
-   * anything that arrived or got confirmed since the last sync shows up there:
-   * the address is up to date if that tx is older than the last sync, or is
-   * stored exactly as chronik reports it.
+   * Whether an address needs no sync, judging by chronik's newest tx for it and
+   * its tx count. The newest tx being stored as chronik reports it doesn't prove
+   * that nothing was missed (the websocket may have stored it while an earlier
+   * tx went unseen), so we must also hold as many txs as chronik does. An
+   * address we don't store every tx of never matches and is fetched in full.
    */
-  private async isNewestTxAlreadySynced (address: Address, newestTx: Tx | undefined, lastSyncedTimestampSeconds: number): Promise<boolean> {
-    if (newestTx === undefined) return true
-    const newestTs = Number(newestTx.block?.timestamp ?? newestTx.timeFirstSeen)
-    if (newestTs < lastSyncedTimestampSeconds) return true
+  private async isAddressAlreadySynced (address: Address, newestTx: Tx | undefined, numTxs: number): Promise<boolean> {
+    if (newestTx === undefined) return numTxs === 0
     const stored = await prisma.transaction.findUnique({
       where: {
         Transaction_hash_addressId_unique_constraint: { hash: newestTx.txid, addressId: address.id }
       },
-      select: { confirmed: true, orphaned: true }
+      select: { confirmed: true, orphaned: true, timestamp: true }
     })
-    return stored !== null && !stored.orphaned && stored.confirmed === (newestTx.block !== undefined)
+    if (
+      stored === null ||
+      stored.orphaned ||
+      stored.confirmed !== (newestTx.block !== undefined) ||
+      stored.timestamp !== Number(newestTx.block?.timestamp ?? newestTx.timeFirstSeen)
+    ) {
+      return false
+    }
+    const storedCount = await prisma.transaction.count({ where: { addressId: address.id, orphaned: false } })
+    return storedCount === numTxs
   }
 
   private logSyncTimings (
@@ -688,17 +699,21 @@ export class ChronikBlockchainClient {
         // chronik (and the wire) ~200x what is needed to find that out.
         if (lastSyncedTimestampSeconds > 0) {
           const probeStartedAt = Date.now()
-          let newestTxs: Tx[] | undefined
+          let newest: { txs: Tx[], numTxs: number } | undefined
           try {
-            newestTxs = await this.getPaginatedTxs(address.address, 0, 1)
+            newest = await this.getHistoryPage(address.address, 0, 1)
             pagesFetched++
           } catch (err: any) {
             // The full fetch below reports the failure if it persists.
           } finally {
             chronikMs += Date.now() - probeStartedAt
           }
-          if (newestTxs !== undefined && await this.isNewestTxAlreadySynced(address, newestTxs[0], lastSyncedTimestampSeconds)) {
-            hasReachedStoppingCondition = true
+          if (newest !== undefined) {
+            try {
+              hasReachedStoppingCondition = await this.isAddressAlreadySynced(address, newest.txs[0], newest.numTxs)
+            } catch (err: any) {
+              console.warn(`${addrLogPrefix} couldn't check for stored txs, fetching its txs: ${err.message as string}`)
+            }
           }
         }
 

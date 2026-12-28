@@ -2395,14 +2395,25 @@ describe('startup sync of addresses with nothing new', () => {
   const confirmedTx = (txid: string, timestamp: number): any => ({ txid, block: { timestamp }, timeFirstSeen: timestamp, inputs: [], outputs: [] })
   const unconfirmedTx = (txid: string, timeFirstSeen: number): any => ({ txid, timeFirstSeen, inputs: [], outputs: [] })
 
-  // Serves `history` (newest first) page by page, like chronik does.
-  const setup = (history: any[]): { client: ChronikBlockchainClient, getPage: jest.SpyInstance } => {
+  // Serves `chronikHistory` (newest first) page by page, as chronik does, and
+  // answers DB lookups from `storedTxs`.
+  const setup = (chronikHistory: any[], storedTxs: any[]): { client: ChronikBlockchainClient, history: jest.SpyInstance } => {
     const client = new ChronikBlockchainClient('ecash')
-    const getPage = jest.spyOn(client, 'getPaginatedTxs').mockImplementation(
-      async (_address: string, page: number, pageSize: number) => history.slice(page * pageSize, (page + 1) * pageSize)
-    )
-    return { client, getPage }
+    const history = jest.spyOn(client as any, 'getHistoryPage').mockImplementation(async (...args: any[]) => {
+      const [, page, pageSize] = args as [string, number, number]
+      return {
+        txs: chronikHistory.slice(page * pageSize, (page + 1) * pageSize),
+        numTxs: chronikHistory.length
+      }
+    })
+    jest.spyOn(prisma.transaction, 'findUnique').mockImplementation((async (args: any) => {
+      const { hash } = args.where.Transaction_hash_addressId_unique_constraint
+      return storedTxs.find(t => t.hash === hash) ?? null
+    }) as any)
+    jest.spyOn(prisma.transaction, 'count').mockResolvedValue(storedTxs.filter(t => t.orphaned !== true).length)
+    return { client, history }
   }
+  const stored = (hash: string, timestamp: number, confirmed = true, orphaned = false): any => ({ hash, timestamp, confirmed, orphaned })
 
   const fetchedTxids = async (client: ChronikBlockchainClient, addr = address): Promise<string[]> => {
     const txids: string[] = []
@@ -2412,8 +2423,8 @@ describe('startup sync of addresses with nothing new', () => {
     return txids
   }
 
-  const txsRequested = (getPage: jest.SpyInstance): number =>
-    getPage.mock.calls.reduce<number>((sum, call) => sum + (call[2] as number), 0)
+  const txsRequested = (history: jest.SpyInstance): number =>
+    history.mock.calls.reduce<number>((sum, call) => sum + (call[2] as number), 0)
 
   beforeEach(() => {
     process.env.WS_AUTH_KEY = 'test-auth-key'
@@ -2425,56 +2436,81 @@ describe('startup sync of addresses with nothing new', () => {
     jest.restoreAllMocks()
   })
 
-  it('asks chronik for a single tx when the newest one is already stored', async () => {
-    const { client, getPage } = setup([confirmedTx('newest', lastSyncedTs), confirmedTx('older', lastSyncedTs - 600)])
-    jest.spyOn(prisma.transaction, 'findUnique').mockResolvedValue({ confirmed: true, orphaned: false } as any)
+  it('asks chronik for a single tx when every tx of the address is already stored', async () => {
+    const { client, history } = setup(
+      [confirmedTx('newest', lastSyncedTs), confirmedTx('older', lastSyncedTs - 600)],
+      [stored('newest', lastSyncedTs), stored('older', lastSyncedTs - 600)]
+    )
 
     expect(await fetchedTxids(client)).toEqual([])
-    expect(txsRequested(getPage)).toBe(1)
-  })
-
-  it('asks chronik for a single tx when the newest one predates the last sync', async () => {
-    const { client, getPage } = setup([confirmedTx('older', lastSyncedTs - 600)])
-    const findUnique = jest.spyOn(prisma.transaction, 'findUnique')
-
-    expect(await fetchedTxids(client)).toEqual([])
-    expect(txsRequested(getPage)).toBe(1)
-    expect(findUnique).not.toHaveBeenCalled()
+    expect(txsRequested(history)).toBe(1)
   })
 
   it('fetches the txs when the newest one is not stored', async () => {
-    const { client } = setup([confirmedTx('missed', lastSyncedTs + 600), confirmedTx('known', lastSyncedTs)])
-    jest.spyOn(prisma.transaction, 'findUnique').mockResolvedValue(null)
+    const { client } = setup(
+      [confirmedTx('missed', lastSyncedTs + 600), confirmedTx('known', lastSyncedTs)],
+      [stored('known', lastSyncedTs)]
+    )
 
     expect(await fetchedTxids(client)).toEqual(['missed', 'known'])
   })
 
+  it('fetches the txs when one was missed below a newest tx that is stored', async () => {
+    const { client } = setup(
+      [unconfirmedTx('seen-in-mempool', lastSyncedTs), confirmedTx('missed', lastSyncedTs)],
+      [stored('seen-in-mempool', lastSyncedTs, false)]
+    )
+
+    expect(await fetchedTxids(client)).toEqual(['seen-in-mempool', 'missed'])
+  })
+
   it('fetches the txs when the newest one got confirmed since it was stored', async () => {
-    const { client } = setup([confirmedTx('confirmed-meanwhile', lastSyncedTs + 600)])
-    jest.spyOn(prisma.transaction, 'findUnique').mockResolvedValue({ confirmed: false, orphaned: false } as any)
+    const { client } = setup(
+      [confirmedTx('confirmed-meanwhile', lastSyncedTs + 600)],
+      [stored('confirmed-meanwhile', lastSyncedTs, false)]
+    )
 
     expect(await fetchedTxids(client)).toEqual(['confirmed-meanwhile'])
   })
 
+  it('fetches the txs when the newest one moved to a block with another timestamp', async () => {
+    const { client } = setup(
+      [confirmedTx('re-mined', lastSyncedTs + 600)],
+      [stored('re-mined', lastSyncedTs)]
+    )
+
+    expect(await fetchedTxids(client)).toEqual(['re-mined'])
+  })
+
   it('fetches the txs when the newest one is stored as orphaned', async () => {
-    const { client } = setup([unconfirmedTx('back-in-mempool', lastSyncedTs + 600)])
-    jest.spyOn(prisma.transaction, 'findUnique').mockResolvedValue({ confirmed: false, orphaned: true } as any)
+    const { client } = setup(
+      [unconfirmedTx('back-in-mempool', lastSyncedTs + 600)],
+      [stored('back-in-mempool', lastSyncedTs + 600, false, true)]
+    )
 
     expect(await fetchedTxids(client)).toEqual(['back-in-mempool'])
   })
 
   it('fetches the whole history of an address that was never synced, even if its newest tx is stored', async () => {
     const neverSynced = { ...address, lastSynced: null }
-    const { client } = setup([confirmedTx('from-websocket', 1700000600), confirmedTx('never-fetched', 1699990000)])
-    jest.spyOn(prisma.transaction, 'findUnique').mockResolvedValue({ confirmed: true, orphaned: false } as any)
+    const { client } = setup(
+      [confirmedTx('from-websocket', 1700000600), confirmedTx('never-fetched', 1699990000)],
+      [stored('from-websocket', 1700000600)]
+    )
 
     expect(await fetchedTxids(client, neverSynced)).toEqual(['from-websocket', 'never-fetched'])
   })
 
   it('still fetches the txs when the single-tx request fails', async () => {
-    const { client, getPage } = setup([confirmedTx('missed', lastSyncedTs + 600)])
-    getPage.mockRejectedValueOnce(new Error('chronik hiccup'))
-    jest.spyOn(prisma.transaction, 'findUnique').mockResolvedValue(null)
+    const { client, history } = setup([confirmedTx('missed', lastSyncedTs + 600)], [])
+    history.mockRejectedValueOnce(new Error('chronik hiccup'))
+
+    expect(await fetchedTxids(client)).toEqual(['missed'])
+  })
+
+  it('still fetches the txs when the stored txs cannot be read', async () => {
+    const { client } = setup([confirmedTx('missed', lastSyncedTs + 600)], [])
+    jest.spyOn(prisma.transaction, 'findUnique').mockRejectedValue(new Error('db hiccup'))
 
     expect(await fetchedTxids(client)).toEqual(['missed'])
   })
