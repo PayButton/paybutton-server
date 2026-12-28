@@ -182,3 +182,119 @@
   max-width: 260px;
   overflow-wrap: anywhere;
 }
+
+.sort_button {
+  all: unset;
+  cursor: pointer;
+}
+
+/* The global hover style of buttons would paint the header with the accent colour */
+.sort_button.sort_button:hover {
+  background-color: transparent !important;
+  color: inherit !important;
+}
+
+.sort_button:focus-visible {
+  outline: 2px solid var(--accent-color);
+  outline-offset: 2px;
+}
+
+/* Sort markers follow the column title instead of sitting at the edge of the next column */
+.tables :global(th[aria-sort='none'])::after {
+  content: '';
+  display: inline-block;
+  width: 8px;
+  height: 12px;
+  margin-left: 6px;
+  vertical-align: -1px;
+  background-color: var(--primary-text-color);
+  opacity: 0.3;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 12'%3E%3Cpath d='M4 0l4 5H0zM4 12l4-5H0z'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 12'%3E%3Cpath d='M4 0l4 5H0zM4 12l4-5H0z'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.tables :global(.table-sort-arrow-down),
+.tables :global(.table-sort-arrow-up) {
+  position: static;
+  display: inline-block;
+  margin: 0 0 1px 6px;
+  opacity: 0.8;
+}
+
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  margin: 20px 0;
+  padding: 6px;
+  border-radius: 12px;
+  background-color: var(--secondary-bg-color);
+}
+
+.tab {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 10px 16px;
+  border: none;
+  border-radius: 8px;
+  background-color: transparent;
+  color: var(--primary-text-color);
+  font-size: 15px;
+  cursor: pointer;
+}
+
+/* Out-ranks the global hover style of buttons, which would make every hovered tab look selected */
+.tab:not([aria-selected='true']):hover {
+  background-color: var(--primary-bg-color) !important;
+  color: var(--primary-text-color) !important;
+}
+
+.tab[aria-selected='true'] {
+  background-color: var(--accent-color);
+  color: var(--on-accent-color);
+  font-weight: 500;
+}
+
+.tab:focus-visible {
+  outline: 2px solid var(--primary-text-color);
+  outline-offset: 2px;
+}
+
+.tab_badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background-color: var(--primary-bg-color);
+  color: var(--primary-text-color);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.tab[aria-selected='true'] .tab_badge {
+  background-color: rgba(255, 255, 255, 0.6);
+  color: var(--on-accent-color);
+}
+
+.tab_dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.tab_dot_running {
+  background-color: #1d4fae;
+}
+
+.tab_dot_ok {
+  background-color: #2e9e5b;
+}
+
+.tab_dot_error {
+  background-color: #d9534f;
+}

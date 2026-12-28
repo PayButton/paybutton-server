@@ -629,6 +629,13 @@ export interface AdminTriggerFilters {
   onlyBlockedDestinations: boolean
 }
 
+export const ADMIN_TRIGGER_SORT_FIELDS = ['createdAt', 'owner', 'button', 'destination', 'lastRun', 'status'] as const
+
+export interface AdminTriggerSort {
+  sortBy: typeof ADMIN_TRIGGER_SORT_FIELDS[number]
+  sortDesc: boolean
+}
+
 export type AdminTriggersUpdateInput = {
   action: typeof ADMIN_TRIGGER_ACTIONS[number]
   target: typeof ADMIN_TRIGGER_TARGETS[number]
@@ -654,6 +661,13 @@ export const parseAdminTriggerFilters = function (params: any): AdminTriggerFilt
     searchField: parseOption(params?.searchField, ADMIN_TRIGGER_SEARCH_FIELDS, 'owner'),
     search: search.trim(),
     onlyBlockedDestinations: parseOption(String(params?.onlyBlockedDestinations ?? false), ['true', 'false']) === 'true'
+  }
+}
+
+export const parseAdminTriggerSort = function (params: any): AdminTriggerSort {
+  return {
+    sortBy: parseOption(params?.sortBy, ADMIN_TRIGGER_SORT_FIELDS, 'createdAt'),
+    sortDesc: parseOption(String(params?.sortDesc ?? true), ['true', 'false']) === 'true'
   }
 }
 

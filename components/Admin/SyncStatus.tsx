@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react'
 import type { SyncStatus as SyncStatusData } from 'services/syncStatusService'
 import type { NetworkSyncProgress, SyncPhase } from 'redis/syncProgress'
 import style from './admin.module.css'
+import SortableTh, { SortState, sortRows } from './SortableTh'
+import type { TabBadge } from './Tabs'
 
 const POLL_INTERVAL_MS = 5000
 // The job refreshes its progress at least every 30s while running.
@@ -67,9 +69,15 @@ function JobNetwork ({ slug, net, now }: { slug: string, net: NetworkSyncProgres
   )
 }
 
-export default function SyncStatus (): JSX.Element {
+interface IProps {
+  onBadge: (badge: TabBadge | undefined) => void
+}
+
+export default function SyncStatus ({ onBadge }: IProps): JSX.Element {
   const [data, setData] = useState<SyncStatusData | undefined>()
   const [error, setError] = useState<string | undefined>()
+  const [syncingSort, setSyncingSort] = useState<SortState<'address' | 'network' | 'since'>>({ key: 'since', desc: false })
+  const [failedSort, setFailedSort] = useState<SortState<'address' | 'network' | 'error'>>({ key: 'address', desc: false })
 
   useEffect(() => {
     let cancelled = false
@@ -102,19 +110,35 @@ export default function SyncStatus (): JSX.Element {
     }
   }, [])
 
+  const now = data?.serverTime ?? 0
+  const job = data?.job ?? null
+  const stalled = job?.status === 'running' && now - job.updatedAt > JOB_STALLED_AFTER_MS
+  const jobState = job === null ? undefined : stalled ? 'stalled' : job.status
+  useEffect(() => {
+    // The error message isn't visible from the other tabs, where the last known state would look current
+    if (error !== undefined) return onBadge({ text: 'Unavailable', tone: 'error', title: error })
+    if (jobState === undefined) return onBadge(undefined)
+    onBadge({
+      text: jobState.charAt(0).toUpperCase() + jobState.slice(1),
+      tone: jobState === 'running' ? 'running' : jobState === 'completed' ? 'ok' : 'error'
+    })
+  }, [jobState, error])
+
   if (data === undefined) {
-    return <>
-      <h3>Sync Status</h3>
-      <p>{error !== undefined ? `Failed to load sync status: ${error}` : 'Loading…'}</p>
-    </>
+    return <p>{error !== undefined ? `Failed to load sync status: ${error}` : 'Loading…'}</p>
   }
 
-  const now = data.serverTime
-  const job = data.job
-  const stalled = job?.status === 'running' && now - job.updatedAt > JOB_STALLED_AFTER_MS
-  const failedAddresses = job === null
-    ? []
-    : Object.entries(job.networks).flatMap(([slug, n]) => n.failedAddresses.map(f => ({ ...f, slug })))
+  const networkTitle = (slug: string): string => NETWORK_TITLES[slug] ?? slug
+  const syncingAddresses = sortRows(
+    data.syncingAddresses,
+    a => syncingSort.key === 'network' ? networkTitle(a.network) : a[syncingSort.key],
+    syncingSort.desc
+  )
+  const failedAddresses = sortRows(
+    job === null ? [] : Object.entries(job.networks).flatMap(([slug, n]) => n.failedAddresses.map(f => ({ ...f, slug }))),
+    f => failedSort.key === 'network' ? networkTitle(f.slug) : f[failedSort.key],
+    failedSort.desc
+  )
 
   let jobStatusLabel = 'No run recorded'
   let jobStatusClass = ''
@@ -135,7 +159,6 @@ export default function SyncStatus (): JSX.Element {
   }
 
   return <>
-    <h3>Sync Status</h3>
     {error !== undefined && <p className={style.sync_error}>Last refresh failed: {error}</p>}
 
     <div className={`paybutton-table-ctn ${style.sync_card}`}>
@@ -196,14 +219,20 @@ export default function SyncStatus (): JSX.Element {
     </div>
 
     {data.syncingAddresses.length > 0 && <div className={`paybutton-table-ctn ${style.sync_card}`}>
-      <h4>Currently syncing addresses (oldest first)</h4>
+      <h4>Currently syncing addresses</h4>
       <table>
-        <thead><tr><th>Address</th><th>Network</th><th>Syncing since</th></tr></thead>
+        <thead>
+          <tr>
+            <SortableTh sortKey="address" sort={syncingSort} onSort={setSyncingSort}>Address</SortableTh>
+            <SortableTh sortKey="network" sort={syncingSort} onSort={setSyncingSort}>Network</SortableTh>
+            <SortableTh sortKey="since" sort={syncingSort} onSort={setSyncingSort}>Syncing since</SortableTh>
+          </tr>
+        </thead>
         <tbody>
-          {data.syncingAddresses.map(a => (
+          {syncingAddresses.map(a => (
             <tr key={a.address} className={a.stuck ? style.sync_error : ''}>
               <td className={style.address_cell}>{a.address}</td>
-              <td>{NETWORK_TITLES[a.network] ?? a.network}</td>
+              <td>{networkTitle(a.network)}</td>
               <td>{formatDuration(now - a.since)} ago{a.stuck ? ' (stuck?)' : ''}</td>
             </tr>
           ))}
@@ -214,12 +243,18 @@ export default function SyncStatus (): JSX.Element {
     {failedAddresses.length > 0 && <div className={`paybutton-table-ctn ${style.sync_card}`}>
       <h4>Failed addresses in last job run</h4>
       <table>
-        <thead><tr><th>Address</th><th>Network</th><th>Error</th></tr></thead>
+        <thead>
+          <tr>
+            <SortableTh sortKey="address" sort={failedSort} onSort={setFailedSort}>Address</SortableTh>
+            <SortableTh sortKey="network" sort={failedSort} onSort={setFailedSort}>Network</SortableTh>
+            <SortableTh sortKey="error" sort={failedSort} onSort={setFailedSort}>Error</SortableTh>
+          </tr>
+        </thead>
         <tbody>
           {failedAddresses.map(f => (
             <tr key={`${f.slug}:${f.address}`}>
               <td className={style.address_cell}>{f.address}</td>
-              <td>{NETWORK_TITLES[f.slug] ?? f.slug}</td>
+              <td>{networkTitle(f.slug)}</td>
               <td className={style.sync_error}>{f.error}</td>
             </tr>
           ))}
