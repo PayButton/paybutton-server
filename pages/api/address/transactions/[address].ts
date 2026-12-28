@@ -6,13 +6,14 @@ import { upsertAddress } from 'services/addressService'
 import Cors from 'cors'
 import { runMiddleware } from 'utils/index'
 import { multiBlockchainClient } from 'services/chronikService'
+import { withApiLog } from 'utils/apiLog'
 
 const { ADDRESS_NOT_PROVIDED_400, INVALID_ADDRESS_400, NO_ADDRESS_FOUND_404, STARTED_SYNC_200 } = RESPONSE_MESSAGES
 const cors = Cors({
   methods: ['GET', 'HEAD']
 })
 
-export default async (req: NextApiRequest, res: NextApiResponse): Promise<void> => {
+const handler = async (req: NextApiRequest, res: NextApiResponse): Promise<void> => {
   await runMiddleware(req, res, cors)
   if (req.method === 'GET') {
     try {
@@ -76,3 +77,5 @@ export default async (req: NextApiRequest, res: NextApiResponse): Promise<void> 
     }
   }
 }
+
+export default withApiLog(handler)

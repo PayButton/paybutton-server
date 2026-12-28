@@ -4,8 +4,9 @@ import { setSession } from 'utils/setSession'
 import { RESPONSE_MESSAGES } from 'constants/index'
 import { multiBlockchainClient } from 'services/chronikService'
 import { fetchAddressesArray } from 'services/addressService'
+import { withApiLog } from 'utils/apiLog'
 
-export default async (req: any, res: any): Promise<void> => {
+const handler = async (req: any, res: any): Promise<void> => {
   if (req.method === 'POST') {
     await setSession(req, res)
     const values = req.body
@@ -49,3 +50,5 @@ export default async (req: any, res: any): Promise<void> => {
     }
   }
 }
+
+export default withApiLog(handler)

@@ -2,8 +2,9 @@ import { setSession } from 'utils/setSession'
 import { RESPONSE_MESSAGES } from 'constants/index'
 import { CreateInvoiceParams, UpdateInvoiceParams, createInvoice, updateInvoice } from 'services/invoiceService'
 import { Decimal } from '@prisma/client/runtime/library'
+import { withApiLog } from 'utils/apiLog'
 
-export default async (
+const handler = async (
   req: any,
   res: any
 ): Promise<void> => {
@@ -61,3 +62,5 @@ export default async (
     }
   }
 }
+
+export default withApiLog(handler)

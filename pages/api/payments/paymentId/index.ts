@@ -3,6 +3,7 @@ import { generatePaymentId } from 'services/clientPaymentService'
 import { parseAddress, parseCreatePaymentIdPOSTRequest } from 'utils/validators'
 import { RESPONSE_MESSAGES } from 'constants/index'
 import { runMiddleware } from 'utils/index'
+import { withApiLog } from 'utils/apiLog'
 
 import Cors from 'cors'
 
@@ -10,7 +11,7 @@ const cors = Cors({
   methods: ['POST']
 })
 
-export default async (req: any, res: any): Promise<void> => {
+const handler = async (req: any, res: any): Promise<void> => {
   await runMiddleware(req, res, cors)
   if (req.method === 'POST') {
     try {
@@ -38,3 +39,5 @@ export default async (req: any, res: any): Promise<void> => {
       .json(RESPONSE_MESSAGES.METHOD_NOT_ALLOWED_405)
   }
 }
+
+export default withApiLog(handler)

@@ -1,8 +1,9 @@
 import { fetchUserProfileFromId } from 'services/userService'
 import { setSession } from 'utils/setSession'
 import { getFilteredTransactionCount } from 'services/transactionService'
+import { withApiLog } from 'utils/apiLog'
 
-export default async (req: any, res: any): Promise<void> => {
+const handler = async (req: any, res: any): Promise<void> => {
   if (req.method === 'GET') {
     await setSession(req, res)
     const userId = req.session.userId
@@ -33,3 +34,5 @@ export default async (req: any, res: any): Promise<void> => {
     res.status(405).json({ error: 'Method not allowed' })
   }
 }
+
+export default withApiLog(handler)

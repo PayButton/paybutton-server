@@ -1,8 +1,9 @@
 import * as invoiceService from 'services/invoiceService'
 import { RESPONSE_MESSAGES } from 'constants/index'
 import { setSession } from 'utils/setSession'
+import { withApiLog } from 'utils/apiLog'
 
-export default async (
+const handler = async (
   req: any,
   res: any
 ): Promise<void> => {
@@ -24,3 +25,5 @@ export default async (
     }
   }
 }
+
+export default withApiLog(handler)

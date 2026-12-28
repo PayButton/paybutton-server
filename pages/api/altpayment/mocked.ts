@@ -1,6 +1,7 @@
 import { NextApiResponse, NextApiRequest } from 'next/types'
+import { withApiLog } from 'utils/apiLog'
 
-export default async (req: NextApiRequest, res: NextApiResponse): Promise<void> => {
+const handler = async (req: NextApiRequest, res: NextApiResponse): Promise<void> => {
   if (req.method === 'GET') {
     res.setHeader('Access-Control-Allow-Origin', '*')
     res.status(200).json({
@@ -25,3 +26,5 @@ export default async (req: NextApiRequest, res: NextApiResponse): Promise<void> 
     })
   }
 }
+
+export default withApiLog(handler)

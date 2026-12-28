@@ -5,13 +5,14 @@ import Cors from 'cors'
 import { runMiddleware, satoshisToUnit } from 'utils/index'
 import xecaddr from 'xecaddrjs'
 import { multiBlockchainClient } from 'services/chronikService'
+import { withApiLog } from 'utils/apiLog'
 
 const { ADDRESS_NOT_PROVIDED_400, INVALID_ADDRESS_400, CHRONIK_UNAVAILABLE_503 } = RESPONSE_MESSAGES
 const cors = Cors({
   methods: ['GET', 'HEAD']
 })
 
-export default async (req: NextApiRequest, res: NextApiResponse): Promise<void> => {
+const handler = async (req: NextApiRequest, res: NextApiResponse): Promise<void> => {
   await runMiddleware(req, res, cors)
   if (req.method === 'GET') {
     try {
@@ -36,3 +37,5 @@ export default async (req: NextApiRequest, res: NextApiResponse): Promise<void> 
     }
   }
 }
+
+export default withApiLog(handler)

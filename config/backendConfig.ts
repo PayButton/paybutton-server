@@ -5,6 +5,15 @@ import { TypeInput } from 'supertokens-node/types'
 import * as walletService from 'services/walletService'
 import EmailVerification from 'supertokens-node/recipe/emailverification'
 import Dashboard from 'supertokens-node/recipe/dashboard'
+import {
+  logDashboardAccess,
+  logEmailVerificationResult,
+  logPasswordResetRequest,
+  logPasswordResetResult,
+  logSignInResult,
+  logSignOut,
+  logSignUpResult
+} from 'utils/authEvents'
 
 // The dashboard can manage every user and login method, so it stays off unless
 // its admins are explicitly listed.
@@ -43,6 +52,7 @@ export const backendConfig = (): TypeInput => {
                 // pre sign up logic goes here
 
                 const response = await originalImplementation.signUpPOST(input)
+                logSignUpResult(input, response)
 
                 if (response.status === 'OK') {
                   void walletService.createDefaultWalletForUser(response.user.id)
@@ -60,21 +70,93 @@ export const backendConfig = (): TypeInput => {
                 // pre sign in logic goes here
 
                 const response = await originalImplementation.signInPOST(input)
+                logSignInResult(input, response)
 
                 if (response.status === 'OK') {
                   // post sign in logic goes here
                 }
+                return response
+              },
+
+              generatePasswordResetTokenPOST: async function (input) {
+                if (originalImplementation.generatePasswordResetTokenPOST === undefined) {
+                  throw Error('Should never come here')
+                }
+                const response = await originalImplementation.generatePasswordResetTokenPOST(input)
+                logPasswordResetRequest(input, response)
+                return response
+              },
+
+              passwordResetPOST: async function (input) {
+                if (originalImplementation.passwordResetPOST === undefined) {
+                  throw Error('Should never come here')
+                }
+                const response = await originalImplementation.passwordResetPOST(input)
+                logPasswordResetResult(input, response)
                 return response
               }
             }
           }
         }
       }),
-      SessionNode.init(),
-      EmailVerification.init({
-        mode: 'REQUIRED'
+      SessionNode.init({
+        override: {
+          apis: (originalImplementation) => {
+            return {
+              ...originalImplementation,
+              signOutPOST: async function (input) {
+                if (originalImplementation.signOutPOST === undefined) {
+                  throw Error('Should never come here')
+                }
+                const userId = input.session.getUserId()
+                const response = await originalImplementation.signOutPOST(input)
+                logSignOut(input.options.req, userId, response.status)
+                return response
+              }
+            }
+          }
+        }
       }),
-      ...(dashboardAdmins.length > 0 ? [Dashboard.init({ admins: dashboardAdmins })] : [])
+      EmailVerification.init({
+        mode: 'REQUIRED',
+        override: {
+          apis: (originalImplementation) => {
+            return {
+              ...originalImplementation,
+              verifyEmailPOST: async function (input) {
+                if (originalImplementation.verifyEmailPOST === undefined) {
+                  throw Error('Should never come here')
+                }
+                const response = await originalImplementation.verifyEmailPOST(input)
+                logEmailVerificationResult(input.options.req, response)
+                return response
+              }
+            }
+          }
+        }
+      }),
+      ...(dashboardAdmins.length > 0
+        ? [Dashboard.init({
+            admins: dashboardAdmins,
+            override: {
+              functions: (originalImplementation) => {
+                return {
+                  ...originalImplementation,
+                  shouldAllowAccess: async function (input) {
+                    try {
+                      const allowed = await originalImplementation.shouldAllowAccess(input)
+                      logDashboardAccess(input.req, allowed)
+                      return allowed
+                    } catch (err) {
+                      logDashboardAccess(input.req, false)
+                      throw err
+                    }
+                  }
+                }
+              }
+            }
+          })]
+        : [])
     ],
     isInServerlessEnv: true
   }

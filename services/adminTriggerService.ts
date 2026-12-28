@@ -4,6 +4,7 @@ import prisma from 'prisma-local/clientInstance'
 import { RESPONSE_MESSAGES } from 'constants/index'
 import { isWebhookURLAllowed } from 'utils/webhookRequest'
 import { AdminTriggerFilters, AdminTriggersUpdateInput } from 'utils/validators'
+import { log } from 'utils/logger'
 
 // Supertokens returns at most this many users per search, without telling
 // whether there were more.
@@ -211,6 +212,11 @@ export async function updateAdminTriggers (adminId: string, input: AdminTriggers
         data: { disabledAt: disabling ? now : null }
       }))
   const count = (await prisma.$transaction(updates)).reduce((sum, result) => sum + result.count, 0)
-  console.log(`[ADMIN TRIGGERS]: admin ${adminId} ${action}d ${count} ${target}`)
+  log.security('admin.triggers.update', `Admin ${action}d ${count} ${target}`, {
+    userId: adminId,
+    action,
+    target,
+    count
+  }, 'info')
   return count
 }

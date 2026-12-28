@@ -3,8 +3,9 @@ import { getNetworkFromSlug } from 'services/networkService'
 import { getCurrentPricesForNetworkId, QuoteValues } from 'services/priceService'
 import { parseError } from 'utils/validators'
 import { RESPONSE_MESSAGES, DEFAULT_QUOTE_SLUG } from 'constants/index'
+import { withApiLog } from 'utils/apiLog'
 
-export default async (req: NextApiRequest, res: NextApiResponse): Promise<void> => {
+const handler = async (req: NextApiRequest, res: NextApiResponse): Promise<void> => {
   if (req.method === 'GET') {
     const networkSlug = req.query.networkSlug as string
     try {
@@ -29,3 +30,5 @@ export default async (req: NextApiRequest, res: NextApiResponse): Promise<void> 
     }
   }
 }
+
+export default withApiLog(handler)

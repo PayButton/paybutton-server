@@ -27,6 +27,6 @@ describe('SuperTokens dashboard', () => {
   it('is limited to the listed admins', () => {
     process.env.SUPERTOKENS_DASHBOARD_ADMINS = 'a@example.com, b@example.com'
     backendConfig()
-    expect(initSpy).toHaveBeenCalledWith({ admins: ['a@example.com', 'b@example.com'] })
+    expect(initSpy).toHaveBeenCalledWith(expect.objectContaining({ admins: ['a@example.com', 'b@example.com'] }))
   })
 })

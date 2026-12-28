@@ -1,8 +1,9 @@
 import { NextApiRequest, NextApiResponse } from 'next'
 import * as networkService from 'services/networkService'
 import config from 'config'
+import { withApiLog } from 'utils/apiLog'
 
-export default async (req: NextApiRequest, res: NextApiResponse): Promise<void> => {
+const handler = async (req: NextApiRequest, res: NextApiResponse): Promise<void> => {
   if (req.method === 'GET') {
     try {
       const networkList = await networkService.getNetworks(config.showTestNetworks)
@@ -15,3 +16,5 @@ export default async (req: NextApiRequest, res: NextApiResponse): Promise<void> 
     }
   }
 }
+
+export default withApiLog(handler)
