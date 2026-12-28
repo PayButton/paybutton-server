@@ -113,6 +113,20 @@ describe('GET /api/admin/triggers', () => {
     expect(await listed({ searchField: 'button', search: 'https://paybutton.org/button/unknown' })).toEqual([])
   })
 
+  it('does not match a button named after the id or link of another one', async () => {
+    const link = `https://paybutton.org/button/${badPaybuttonId}`
+    const { paybuttonId: id } = await prisma.paybuttonTrigger.findUniqueOrThrow({ where: { id: ids.goodWebhook } })
+    const { name } = await prisma.paybutton.findUniqueOrThrow({ where: { id } })
+    await prisma.paybutton.update({ where: { id }, data: { name: `Copy of ${link}` } })
+    try {
+      for (const search of [badPaybuttonId, link]) {
+        expect(await listed({ searchField: 'button', search })).toEqual(['badEmail', 'internalWebhook'])
+      }
+    } finally {
+      await prisma.paybutton.update({ where: { id }, data: { name } })
+    }
+  })
+
   it('does not treat a search as a pattern', async () => {
     expect(await listed({ searchField: 'destination', search: 'a_b' })).toEqual(['goodWebhook'])
     expect(await listed({ searchField: 'destination', search: '%' })).toEqual([])
