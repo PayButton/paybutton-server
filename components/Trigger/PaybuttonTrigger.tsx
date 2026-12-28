@@ -33,6 +33,13 @@ export function renderCreditsInfo (
   )
 }
 
+function TriggerStatus ({ exists, disabled }: { exists: boolean, disabled: boolean }): JSX.Element {
+  if (disabled) return <div className={style.inactive_label}>Disabled</div>
+  return exists
+    ? <div className={style.active_label}>Active</div>
+    : <div className={style.inactive_label}>Inactive</div>
+}
+
 export default function PaybuttonTriggerComponent ({ paybuttonId, userProfile }: IProps): JSX.Element {
   const [posterError, setPosterError] = useState('')
   const [emailError, setEmailError] = useState('')
@@ -58,6 +65,9 @@ export default function PaybuttonTriggerComponent ({ paybuttonId, userProfile }:
     watch: watchEmailTrigger
   } = useForm<PaybuttonTriggerPOSTParameters>()
 
+  const accountDisabled = userProfile.triggersDisabledAt != null
+  const [posterDisabled, setPosterDisabled] = useState(accountDisabled)
+  const [emailDisabled, setEmailDisabled] = useState(accountDisabled)
   const canCreate = canUserCreateTriggers(userProfile)
 
   const [initialStateURL, setInitialStateURL] = useState<string>()
@@ -75,12 +85,14 @@ export default function PaybuttonTriggerComponent ({ paybuttonId, userProfile }:
         setValueEmailTrigger('emails', trigger.emails)
         setCurrentEmailTriggerId(trigger.id)
         setInitialStateEmails(trigger.emails)
+        setEmailDisabled(accountDisabled || trigger.disabledAt != null)
       } else {
         setValuePosterTrigger('postData', trigger.postData)
         setValuePosterTrigger('postURL', trigger.postURL)
         setInitialStateData(trigger.postData)
         setInitialStateURL(trigger.postURL)
         setCurrentPosterTriggerId(trigger.id)
+        setPosterDisabled(accountDisabled || trigger.disabledAt != null)
       }
     }
   }
@@ -193,19 +205,20 @@ export default function PaybuttonTriggerComponent ({ paybuttonId, userProfile }:
     <div>
       <div>
         <h4>When a Payment is Received...</h4>
-        {!canCreate && <p>{RESPONSE_MESSAGES.NEW_ACCOUNT_TRIGGERS_403.message}</p>}
+        {(posterDisabled || emailDisabled) && (
+          <p>
+            {accountDisabled
+              ? 'Payment triggers were disabled for this account by an administrator.'
+              : 'A payment trigger of this button was disabled by an administrator.'}
+          </p>
+        )}
+        {!canCreate && !accountDisabled && <p>{RESPONSE_MESSAGES.NEW_ACCOUNT_TRIGGERS_403.message}</p>}
         <div className={style.trigger_ctn}>
           <div className={style.form_ctn}>
             <div className={style.trigger_header}>
               <h5>Send Request</h5>
               <div>
-                {currentPosterTriggerId !== undefined
-                  ? (
-                    <div className={style.active_label}>Active</div>
-                    )
-                  : (
-                    <div className={style.inactive_label}>Inactive</div>
-                    )}
+                <TriggerStatus exists={currentPosterTriggerId !== undefined} disabled={posterDisabled} />
                 <div className={style.credits_info}>{renderCreditsInfo(userProfile, 'PostData')}</div>
               </div>
             </div>
@@ -257,7 +270,7 @@ export default function PaybuttonTriggerComponent ({ paybuttonId, userProfile }:
               <div className={style.trigger_btn_row}>
                 {posterError !== '' && <div className={style.error_message_}>{posterError}</div>}
                 {posterSuccessText !== '' && <div className={style.success_message_}>{posterSuccessText}</div>}
-                {currentPosterTriggerId !== undefined && (
+                {currentPosterTriggerId !== undefined && !posterDisabled && (
                   <button
                     type="button"
                     onClick={() => setClearModal('poster')}
@@ -266,7 +279,7 @@ export default function PaybuttonTriggerComponent ({ paybuttonId, userProfile }:
                     Delete
                   </button>
                 )}
-                <button disabled={disablePosterSubmit || (!canCreate && currentPosterTriggerId === undefined)} type="submit" className="button_main">
+                <button disabled={disablePosterSubmit || posterDisabled || (!canCreate && currentPosterTriggerId === undefined)} type="submit" className="button_main">
                   {currentPosterTriggerId === undefined ? 'Create Send Request' : 'Update Send Request'}
                 </button>
               </div>
@@ -277,13 +290,7 @@ export default function PaybuttonTriggerComponent ({ paybuttonId, userProfile }:
             <div className={style.trigger_header}>
               <h5>Send Email</h5>
               <div>
-                {currentEmailTriggerId !== undefined
-                  ? (
-                    <div className={style.active_label}>Active</div>
-                    )
-                  : (
-                    <div className={style.inactive_label}>Inactive</div>
-                    )}
+                <TriggerStatus exists={currentEmailTriggerId !== undefined} disabled={emailDisabled} />
                 <div className={style.credits_info}>{renderCreditsInfo(userProfile, 'SendEmail')}</div>
               </div>
             </div>
@@ -298,7 +305,7 @@ export default function PaybuttonTriggerComponent ({ paybuttonId, userProfile }:
               <div className={style.trigger_btn_row}>
                 {emailError !== '' && <div className={style.error_message_}>{emailError}</div>}
                 {emailSuccessText !== '' && <div className={style.success_message_}>{emailSuccessText}</div>}
-                {currentEmailTriggerId !== undefined && (
+                {currentEmailTriggerId !== undefined && !emailDisabled && (
                   <button
                     type="button"
                     onClick={() => setClearModal('email')}
@@ -307,7 +314,7 @@ export default function PaybuttonTriggerComponent ({ paybuttonId, userProfile }:
                     Delete
                   </button>
                 )}
-                <button disabled={disableEmailSubmit || (!canCreate && currentEmailTriggerId === undefined)} type="submit" className="button_main">
+                <button disabled={disableEmailSubmit || emailDisabled || (!canCreate && currentEmailTriggerId === undefined)} type="submit" className="button_main">
                   {currentEmailTriggerId === undefined ? 'Create Send Email' : 'Update Send Email'}
                 </button>
               </div>

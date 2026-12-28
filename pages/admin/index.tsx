@@ -14,6 +14,7 @@ import { MainNetworkSlugsType } from 'constants/index'
 import SubscribedAddresses from 'components/Admin/SubscribedAddresses'
 import ChronikURLs from 'components/Admin/ChronikURLs'
 import SyncStatus from 'components/Admin/SyncStatus'
+import PaymentTriggers from 'components/Admin/PaymentTriggers'
 import Loading from 'components/Loading'
 
 export const getServerSideProps: GetServerSideProps = async (context) => {
@@ -99,6 +100,8 @@ export default function Admin ({ user, isAdmin, chronikUrls }: IProps): JSX.Elem
       <ChronikURLs chronikUrls={chronikUrls}/>
       <hr className={style.divisor}/>
       <SyncStatus/>
+      <hr className={style.divisor}/>
+      <PaymentTriggers/>
       <hr className={style.divisor}/>
       <SubscribedAddresses/>
       <hr className={style.divisor}/>
