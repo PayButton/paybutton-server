@@ -1,7 +1,7 @@
 import { BlockInfo, ChronikClient, ConnectionStrategy, ScriptUtxo, Tx, WsConfig, WsEndpoint, WsMsgClient, WsSubScriptClient } from 'chronik-client'
 import { encodeCashAddress, decodeCashAddress } from 'ecashaddrjs'
 import { AddressWithTransaction, BlockchainInfo, TransactionDetails, ProcessedMessages, SubbedAddressesLog, SyncAndSubscriptionReturn, SubscriptionReturn, SimpleBlockInfo, UnconfirmedTxRecheckResult } from 'types/chronikTypes'
-import { CHRONIK_MESSAGE_CACHE_DELAY, RESPONSE_MESSAGES, XEC_TIMESTAMP_THRESHOLD, XEC_NETWORK_ID, BCH_NETWORK_ID, BCH_TIMESTAMP_THRESHOLD, CHRONIK_FETCH_N_TXS_PER_PAGE, KeyValueT, NETWORK_IDS_FROM_SLUGS, SOCKET_MESSAGES, NETWORK_IDS, NETWORK_TICKERS, MainNetworkSlugsType, MAX_MEMPOOL_TXS_TO_PROCESS_AT_A_TIME, MAX_CONFIRMED_TXS_TO_PROCESS_AT_A_TIME, MEMPOOL_PROCESS_DELAY, CONFIRMED_TX_PROCESS_DELAY, CHRONIK_INITIALIZATION_DELAY, CHRONIK_SYNCING_WAIT_TIMEOUT_MS, LATENCY_TEST_CHECK_DELAY, INITIAL_ADDRESS_SYNC_FETCH_CONCURRENTLY, TX_EMIT_BATCH_SIZE, DB_COMMIT_BATCH_SIZE, MAX_TXS_PER_ADDRESS, TX_BATCH_POLLING_DELAY, SLOW_ADDRESS_SYNC_LOG_THRESHOLD, SLOWEST_ADDRESSES_TO_LOG, CHRONIK_HTTP_MAX_TRIES, CHRONIK_HTTP_BASE_DELAY_MS, CHRONIK_WS_BASE_DELAY_MS, CHRONIK_WS_MAX_DELAY_MS, CHRONIK_HTTP_ATTEMPT_TIMEOUT_MS, CHRONIK_REQUEST_TIMEOUT_MS, CHRONIK_UNAVAILABLE_BACKOFF_MS } from 'constants/index'
+import { CHRONIK_MESSAGE_CACHE_DELAY, RESPONSE_MESSAGES, XEC_TIMESTAMP_THRESHOLD, XEC_NETWORK_ID, BCH_NETWORK_ID, BCH_TIMESTAMP_THRESHOLD, CHRONIK_FETCH_N_TXS_PER_PAGE, KeyValueT, NETWORK_IDS_FROM_SLUGS, SOCKET_MESSAGES, NETWORK_IDS, NETWORK_TICKERS, MainNetworkSlugsType, MAX_MEMPOOL_TXS_TO_PROCESS_AT_A_TIME, MAX_CONFIRMED_TXS_TO_PROCESS_AT_A_TIME, MEMPOOL_PROCESS_DELAY, CONFIRMED_TX_PROCESS_DELAY, CHRONIK_INITIALIZATION_DELAY, CHRONIK_SYNCING_WAIT_TIMEOUT_MS, LATENCY_TEST_CHECK_DELAY, INITIAL_ADDRESS_SYNC_FETCH_CONCURRENTLY, TX_EMIT_BATCH_SIZE, DB_COMMIT_BATCH_SIZE, MAX_TXS_PER_ADDRESS, TX_BATCH_POLLING_DELAY, SLOW_ADDRESS_SYNC_LOG_THRESHOLD, SLOWEST_ADDRESSES_TO_LOG, SYNC_PROBE_N_TXS, SYNC_PROBE_TIMESTAMP_MARGIN_SECONDS, CHRONIK_HTTP_MAX_TRIES, CHRONIK_HTTP_BASE_DELAY_MS, CHRONIK_WS_BASE_DELAY_MS, CHRONIK_WS_MAX_DELAY_MS, CHRONIK_HTTP_ATTEMPT_TIMEOUT_MS, CHRONIK_REQUEST_TIMEOUT_MS, CHRONIK_UNAVAILABLE_BACKOFF_MS } from 'constants/index'
 import { productionAddresses } from 'prisma-local/seeds/addresses'
 import prisma from 'prisma-local/clientInstance'
 import {
@@ -532,7 +532,7 @@ export class ChronikBlockchainClient {
     }
   }
 
-  private async getHistoryPage (addressString: string, page: number, pageSize: number): Promise<{ txs: Tx[], numTxs: number }> {
+  public async getPaginatedTxs (addressString: string, page: number, pageSize: number): Promise<Tx[]> {
     const { type, hash160 } = toHash160(addressString)
     const txsPage = await this.chronikCallWithRetry(
       `script history ${addressString} page ${page}`,
@@ -545,40 +545,39 @@ export class ChronikBlockchainClient {
       throw new Error(`Address ${addressString} has too many txs to sync (${txsPage.numTxs} > ${MAX_TXS_PER_ADDRESS}).`)
     }
 
-    return { txs: txsPage.txs, numTxs: txsPage.numTxs }
-  }
-
-  public async getPaginatedTxs (addressString: string, page: number, pageSize: number): Promise<Tx[]> {
-    return (await this.getHistoryPage(addressString, page, pageSize)).txs
+    return txsPage.txs
   }
 
   /**
-   * Whether an address needs no sync, judging by chronik's newest tx for it and
-   * its tx count. The newest tx being stored as chronik reports it doesn't prove
-   * that nothing was missed (the websocket may have stored it while an earlier
-   * tx went unseen), so we must also hold as many txs as chronik does, all of
-   * them confirmed: a stored unconfirmed tx may have left the mempool unnoticed
-   * and would make up for a missed one in the count. An address we don't store
-   * every tx of never matches and is fetched in full.
+   * Whether fetching an address in full would change nothing, judging by its
+   * newest txs (`newestTxs`, a first history page of SYNC_PROBE_N_TXS).
+   * The full fetch only stores unconfirmed txs and those not older than the
+   * last sync, so when the probe reaches past the last sync it holds all of
+   * them, and the fetch is pointless if each is stored as chronik reports it.
+   * Anything else (probe too short, tx missing or different) gets the full fetch.
    */
-  private async isAddressAlreadySynced (address: Address, newestTx: Tx | undefined, numTxs: number): Promise<boolean> {
-    if (newestTx === undefined) return numTxs === 0
-    if (newestTx.block === undefined) return false
-    const stored = await prisma.transaction.findUnique({
-      where: {
-        Transaction_hash_addressId_unique_constraint: { hash: newestTx.txid, addressId: address.id }
-      },
-      select: { confirmed: true, orphaned: true, timestamp: true }
-    })
-    if (stored === null || stored.orphaned || !stored.confirmed || stored.timestamp !== newestTx.block.timestamp) {
-      return false
+  private async wouldFullFetchChangeNothing (address: Address, newestTxs: Tx[], lastSyncedTimestampSeconds: number): Promise<boolean> {
+    const timestampOf = (tx: Tx): number => Number(tx.block?.timestamp ?? tx.timeFirstSeen)
+    const holdsWholeHistory = newestTxs.length < SYNC_PROBE_N_TXS
+    if (!holdsWholeHistory) {
+      const oldest = newestTxs[newestTxs.length - 1]
+      if (oldest.block === undefined || oldest.block.timestamp >= lastSyncedTimestampSeconds - SYNC_PROBE_TIMESTAMP_MARGIN_SECONDS) {
+        return false
+      }
     }
-    const storedCounts = await prisma.transaction.groupBy({
-      by: ['confirmed'],
-      where: { addressId: address.id, orphaned: false },
-      _count: { _all: true }
+    const txsFetchWouldStore = newestTxs
+      .filter(this.txThesholdFilter(address))
+      .filter(t => t.block === undefined || t.block.timestamp >= lastSyncedTimestampSeconds)
+    if (txsFetchWouldStore.length === 0) return true
+    const stored = await prisma.transaction.findMany({
+      where: { addressId: address.id, hash: { in: txsFetchWouldStore.map(t => t.txid) } },
+      select: { hash: true, confirmed: true, orphaned: true, timestamp: true }
     })
-    return storedCounts.length === 1 && storedCounts[0].confirmed && storedCounts[0]._count._all === numTxs
+    const storedByHash = new Map(stored.map(t => [t.hash, t]))
+    return txsFetchWouldStore.every(tx => {
+      const row = storedByHash.get(tx.txid)
+      return row !== undefined && !row.orphaned && row.confirmed === (tx.block !== undefined) && row.timestamp === timestampOf(tx)
+    })
   }
 
   private logSyncTimings (
@@ -608,7 +607,8 @@ export class ChronikBlockchainClient {
    * Yields happen only in the generator body (after each slice finishes, and at final flush).
   */
   private async * fetchLatestTxsForAddresses (
-    addresses: Address[]
+    addresses: Address[],
+    probeFirst = false
   ): AsyncGenerator<FetchedTxsBatch> {
     const logPrefix = `${this.CHRONIK_MSG_PREFIX}[PARALLEL FETCHING]`
 
@@ -698,21 +698,21 @@ export class ChronikBlockchainClient {
 
       try {
         // Most addresses have nothing new on a restart, and a full page costs
-        // chronik (and the wire) ~200x what is needed to find that out.
-        if (lastSyncedTimestampSeconds > 0) {
+        // chronik (and the wire) far more than is needed to find that out.
+        if (probeFirst && lastSyncedTimestampSeconds > 0) {
           const probeStartedAt = Date.now()
-          let newest: { txs: Tx[], numTxs: number } | undefined
+          let newestTxs: Tx[] | undefined
           try {
-            newest = await this.getHistoryPage(address.address, 0, 1)
+            newestTxs = await this.getPaginatedTxs(address.address, 0, SYNC_PROBE_N_TXS)
             pagesFetched++
           } catch (err: any) {
             // The full fetch below reports the failure if it persists.
           } finally {
             chronikMs += Date.now() - probeStartedAt
           }
-          if (newest !== undefined) {
+          if (newestTxs !== undefined) {
             try {
-              hasReachedStoppingCondition = await this.isAddressAlreadySynced(address, newest.txs[0], newest.numTxs)
+              hasReachedStoppingCondition = await this.wouldFullFetchChangeNothing(address, newestTxs, lastSyncedTimestampSeconds)
             } catch (err: any) {
               console.warn(`${addrLogPrefix} couldn't check for stored txs, fetching its txs: ${err.message as string}`)
             }
@@ -1597,7 +1597,9 @@ export class ChronikBlockchainClient {
       const pfx = `${this.CHRONIK_MSG_PREFIX}[PARALLEL FETCHING]`
       console.log(`${pfx} will fetch batches of ${INITIAL_ADDRESS_SYNC_FETCH_CONCURRENTLY} addresses from chronik`)
 
-      for await (const batch of this.fetchLatestTxsForAddresses(addresses)) {
+      // With reconcileClientPayments, txs that are already stored still have
+      // their client payments updated, so fetching them is never pointless.
+      for await (const batch of this.fetchLatestTxsForAddresses(addresses, !reconcileClientPayments)) {
         if (batch.phase === 'addresses-synced') {
           // marcador de slice => desmarca syncing
           await setSyncingBatch(batch.addressesSynced, false)
