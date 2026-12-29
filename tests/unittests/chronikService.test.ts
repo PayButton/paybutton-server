@@ -2397,7 +2397,7 @@ describe('startup sync of addresses with nothing new', () => {
   const unconfirmedTx = (txid: string, timeFirstSeen: number): any => ({ txid, timeFirstSeen, inputs: [], outputs: [] })
   const stored = (hash: string, timestamp: number, confirmed = true, orphaned = false): any => ({ hash, timestamp, confirmed, orphaned })
   // Txs from long before the last sync, all stored.
-  const oldTxs = (n: number): any[] => Array.from({ length: n }, (_, i) => confirmedTx(`old-${i}`, lastSyncedTs - (i + 1) * DAY))
+  const oldTxs = (n: number): any[] => Array.from({ length: n }, (_, i) => confirmedTx(`old-${i}`, lastSyncedTs - (i + 2) * DAY))
   const storedOldTxs = (n: number): any[] => oldTxs(n).map(t => stored(t.txid, t.block.timestamp))
 
   // Serves `chronikHistory` (newest first) page by page, as chronik does, and
@@ -2447,8 +2447,8 @@ describe('startup sync of addresses with nothing new', () => {
 
   it('fetches nothing more for an address whose few txs are all stored, pending ones included', async () => {
     const { client, history } = setup(
-      [unconfirmedTx('pending', lastSyncedTs), confirmedTx('older', lastSyncedTs - DAY)],
-      [stored('pending', lastSyncedTs, false), stored('older', lastSyncedTs - DAY)]
+      [unconfirmedTx('pending', lastSyncedTs), confirmedTx('older', lastSyncedTs - 3600)],
+      [stored('pending', lastSyncedTs, false), stored('older', lastSyncedTs - 3600)]
     )
 
     expect(await fetchedTxids(client)).toEqual([])
@@ -2480,6 +2480,18 @@ describe('startup sync of addresses with nothing new', () => {
     )
 
     expect(await fetchedTxids(client)).toEqual(['newest', 'missed'])
+  })
+
+  it('fetches the txs when the first few do not reach well past the last sync', async () => {
+    // Block timestamps can go backwards, so a tx shortly before the last sync
+    // doesn't show that everything below it is older still.
+    const filler = Array.from({ length: SYNC_PROBE_N_TXS - 1 }, (_, i) => confirmedTx(`recent-${i}`, lastSyncedTs))
+    const { client } = setup(
+      [...filler, confirmedTx('shortly-before', lastSyncedTs - 3600), confirmedTx('missed', lastSyncedTs), ...oldTxs(20)],
+      [...filler.map(t => stored(t.txid, lastSyncedTs)), stored('shortly-before', lastSyncedTs - 3600), ...storedOldTxs(20)]
+    )
+
+    expect(await fetchedTxids(client)).toEqual([...filler.map(t => t.txid), 'missed'])
   })
 
   it('fetches the txs when the recent ones do not fit in the first few', async () => {
