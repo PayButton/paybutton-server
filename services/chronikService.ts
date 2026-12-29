@@ -552,8 +552,10 @@ export class ChronikBlockchainClient {
    * Whether fetching an address in full would change nothing, judging by its
    * newest txs (`newestTxs`, a first history page of SYNC_PROBE_N_TXS).
    * The full fetch only stores unconfirmed txs and those not older than the
-   * last sync, so when the probe reaches past the last sync it holds all of
-   * them, and the fetch is pointless if each is stored as chronik reports it.
+   * last sync. A probe reaching SYNC_PROBE_TIMESTAMP_MARGIN_SECONDS past the
+   * last sync is taken to hold all of them (not a guarantee: block timestamps
+   * can go backwards, see the constant), and the fetch is then pointless if
+   * each is stored as chronik reports it.
    * Anything else (probe too short, tx missing or different) gets the full fetch.
    */
   private async wouldFullFetchChangeNothing (address: Address, newestTxs: Tx[], lastSyncedTimestampSeconds: number): Promise<boolean> {
