@@ -11,7 +11,7 @@ import {
 } from '../../services/chronikService'
 import { Address, Prisma } from '@prisma/client'
 import { fetchAddressesArray, setSyncingBatch } from '../../services/addressService'
-import { CHRONIK_SYNCING_WAIT_TIMEOUT_MS } from '../../constants/index'
+import { CHRONIK_SYNCING_WAIT_TIMEOUT_MS, SYNC_PROBE_N_TXS } from '../../constants/index'
 import { fetchUnconfirmedTransactions, deleteTransactions, markTransactionsOrphaned, upsertTransaction, connectTransactionsToPricesForAddresses, connectTransactionsListToPrices, createManyTransactionsForSync, invalidateCachesForAddresses } from '../../services/transactionService'
 import prisma from '../../prisma-local/clientInstance'
 import { executeAddressTriggers } from '../../services/triggerService'
@@ -2386,5 +2386,188 @@ describe('ChronikBlockchainClient health', () => {
   it('throws while the chronik client is not initialized yet', async () => {
     client.chronik = undefined
     await expect(client.getHealth(1000)).rejects.toThrow('not initialized')
+  })
+})
+
+describe('startup sync of addresses with nothing new', () => {
+  const lastSyncedTs = 1700000000
+  const DAY = 86400
+  const address = { id: 'addr-1', address: 'ecash:addr-1', networkId: 1, lastSynced: new Date(lastSyncedTs * 1000) } as any
+  const confirmedTx = (txid: string, timestamp: number): any => ({ txid, block: { timestamp }, timeFirstSeen: timestamp, inputs: [], outputs: [] })
+  const unconfirmedTx = (txid: string, timeFirstSeen: number): any => ({ txid, timeFirstSeen, inputs: [], outputs: [] })
+  const stored = (hash: string, timestamp: number, confirmed = true, orphaned = false): any => ({ hash, timestamp, confirmed, orphaned })
+  // Txs from long before the last sync, all stored.
+  const oldTxs = (n: number): any[] => Array.from({ length: n }, (_, i) => confirmedTx(`old-${i}`, lastSyncedTs - (i + 2) * DAY))
+  const storedOldTxs = (n: number): any[] => oldTxs(n).map(t => stored(t.txid, t.block.timestamp))
+
+  // Serves `chronikHistory` (newest first) page by page, as chronik does, and
+  // answers DB lookups from `storedTxs`.
+  const setup = (chronikHistory: any[], storedTxs: any[]): { client: ChronikBlockchainClient, history: jest.SpyInstance } => {
+    const client = new ChronikBlockchainClient('ecash')
+    const history = jest.spyOn(client, 'getPaginatedTxs').mockImplementation(
+      async (_address: string, page: number, pageSize: number) => chronikHistory.slice(page * pageSize, (page + 1) * pageSize)
+    )
+    jest.spyOn(prisma.transaction, 'findMany').mockImplementation((async (args: any) => {
+      const hashes: string[] = args.where.hash.in
+      return storedTxs.filter(t => hashes.includes(t.hash))
+    }) as any)
+    return { client, history }
+  }
+
+  const fetchedTxids = async (client: ChronikBlockchainClient, addr = address, probeFirst = true): Promise<string[]> => {
+    const txids: string[] = []
+    for await (const batch of (client as any).fetchLatestTxsForAddresses([addr], probeFirst)) {
+      txids.push(...batch.chronikTxs.map((t: any) => t.tx.txid))
+    }
+    return txids
+  }
+
+  const txsRequested = (history: jest.SpyInstance): number =>
+    history.mock.calls.reduce<number>((sum, call) => sum + (call[2] as number), 0)
+
+  beforeEach(() => {
+    process.env.WS_AUTH_KEY = 'test-auth-key'
+    jest.spyOn(console, 'log').mockImplementation(() => {})
+    jest.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  it('asks chronik for only a few txs when the recent ones are all stored', async () => {
+    const { client, history } = setup(
+      [confirmedTx('newest', lastSyncedTs), ...oldTxs(300)],
+      [stored('newest', lastSyncedTs), ...storedOldTxs(300)]
+    )
+
+    expect(await fetchedTxids(client)).toEqual([])
+    expect(txsRequested(history)).toBe(SYNC_PROBE_N_TXS)
+  })
+
+  it('fetches nothing more for an address whose few txs are all stored, pending ones included', async () => {
+    const { client, history } = setup(
+      [unconfirmedTx('pending', lastSyncedTs), confirmedTx('older', lastSyncedTs - 3600)],
+      [stored('pending', lastSyncedTs, false), stored('older', lastSyncedTs - 3600)]
+    )
+
+    expect(await fetchedTxids(client)).toEqual([])
+    expect(history).toHaveBeenCalledTimes(1)
+  })
+
+  it('fetches the txs when the newest one is not stored', async () => {
+    const { client } = setup(
+      [confirmedTx('missed', lastSyncedTs + 600), confirmedTx('known', lastSyncedTs)],
+      [stored('known', lastSyncedTs)]
+    )
+
+    expect(await fetchedTxids(client)).toEqual(['missed', 'known'])
+  })
+
+  it('fetches the txs when one was missed below a newest tx that is stored', async () => {
+    const { client } = setup(
+      [unconfirmedTx('seen-in-mempool', lastSyncedTs), confirmedTx('missed', lastSyncedTs), ...oldTxs(20)],
+      [stored('seen-in-mempool', lastSyncedTs, false), ...storedOldTxs(20)]
+    )
+
+    expect(await fetchedTxids(client)).toEqual(['seen-in-mempool', 'missed'])
+  })
+
+  it('fetches the txs when one was missed while a stored one is gone from chronik', async () => {
+    const { client } = setup(
+      [confirmedTx('newest', lastSyncedTs), confirmedTx('missed', lastSyncedTs), ...oldTxs(20)],
+      [stored('newest', lastSyncedTs), stored('gone-from-chronik', lastSyncedTs - 60), ...storedOldTxs(20)]
+    )
+
+    expect(await fetchedTxids(client)).toEqual(['newest', 'missed'])
+  })
+
+  it('fetches the txs when the first few do not reach well past the last sync', async () => {
+    // Block timestamps can go backwards, so a tx shortly before the last sync
+    // doesn't show that everything below it is older still.
+    const filler = Array.from({ length: SYNC_PROBE_N_TXS - 1 }, (_, i) => confirmedTx(`recent-${i}`, lastSyncedTs))
+    const { client } = setup(
+      [...filler, confirmedTx('shortly-before', lastSyncedTs - 3600), confirmedTx('missed', lastSyncedTs), ...oldTxs(20)],
+      [...filler.map(t => stored(t.txid, lastSyncedTs)), stored('shortly-before', lastSyncedTs - 3600), ...storedOldTxs(20)]
+    )
+
+    expect(await fetchedTxids(client)).toEqual([...filler.map(t => t.txid), 'missed'])
+  })
+
+  it('fetches the txs when the recent ones do not fit in the first few', async () => {
+    const recent = Array.from({ length: SYNC_PROBE_N_TXS }, (_, i) => confirmedTx(`recent-${i}`, lastSyncedTs))
+    const { client } = setup(
+      [...recent, confirmedTx('missed', lastSyncedTs), ...oldTxs(20)],
+      [...recent.map(t => stored(t.txid, lastSyncedTs)), ...storedOldTxs(20)]
+    )
+
+    expect(await fetchedTxids(client)).toEqual([...recent.map(t => t.txid), 'missed'])
+  })
+
+  it('fetches the txs when the newest one got confirmed since it was stored', async () => {
+    const { client } = setup(
+      [confirmedTx('confirmed-meanwhile', lastSyncedTs)],
+      [stored('confirmed-meanwhile', lastSyncedTs, false)]
+    )
+
+    expect(await fetchedTxids(client)).toEqual(['confirmed-meanwhile'])
+  })
+
+  it('fetches the txs when the newest one moved to a block with another timestamp', async () => {
+    const { client } = setup(
+      [confirmedTx('re-mined', lastSyncedTs + 600)],
+      [stored('re-mined', lastSyncedTs)]
+    )
+
+    expect(await fetchedTxids(client)).toEqual(['re-mined'])
+  })
+
+  it('fetches the txs when the newest one is stored as orphaned', async () => {
+    const { client } = setup(
+      [unconfirmedTx('back-in-mempool', lastSyncedTs + 600)],
+      [stored('back-in-mempool', lastSyncedTs + 600, false, true)]
+    )
+
+    expect(await fetchedTxids(client)).toEqual(['back-in-mempool'])
+  })
+
+  it('fetches the whole history of an address that was never synced, even if its newest tx is stored', async () => {
+    const neverSynced = { ...address, lastSynced: null }
+    const { client } = setup(
+      [confirmedTx('from-websocket', 1700000600), confirmedTx('never-fetched', 1699990000)],
+      [stored('from-websocket', 1700000600)]
+    )
+
+    expect(await fetchedTxids(client, neverSynced)).toEqual(['from-websocket', 'never-fetched'])
+  })
+
+  it('still fetches the txs when the first request fails', async () => {
+    const { client, history } = setup([confirmedTx('missed', lastSyncedTs + 600)], [])
+    history.mockRejectedValueOnce(new Error('chronik hiccup'))
+
+    expect(await fetchedTxids(client)).toEqual(['missed'])
+  })
+
+  it('still fetches the txs when the stored txs cannot be read', async () => {
+    const { client } = setup([confirmedTx('missed', lastSyncedTs + 600)], [])
+    jest.spyOn(prisma.transaction, 'findMany').mockRejectedValue(new Error('db hiccup'))
+
+    expect(await fetchedTxids(client)).toEqual(['missed'])
+  })
+
+  it('fetches stored txs anyway when asked not to check first', async () => {
+    const { client } = setup([confirmedTx('newest', lastSyncedTs)], [stored('newest', lastSyncedTs)])
+
+    expect(await fetchedTxids(client, address, false)).toEqual(['newest'])
+  })
+
+  it('checks first on a plain sync but not when client payments are to be reconciled', async () => {
+    const client = new ChronikBlockchainClient('ecash')
+    const fetch = jest.spyOn(client as any, 'fetchLatestTxsForAddresses').mockImplementation(async function * () {})
+
+    await client.syncAddresses([address], true, false)
+    await client.syncAddresses([address], true, true)
+
+    expect(fetch.mock.calls.map(call => call[1])).toEqual([true, false])
   })
 })

@@ -369,6 +369,14 @@ export const CHRONIK_FETCH_N_TXS_PER_PAGE = 200
 export const INITIAL_ADDRESS_SYNC_FETCH_CONCURRENTLY = 16
 export const TX_EMIT_BATCH_SIZE = 200 // for our generator, not chronik
 export const DB_COMMIT_BATCH_SIZE = 200 // tamanho dos lotes para commit no DB
+// Before fetching full pages for an address, the sync fetches this many of its
+// newest txs to see whether the full fetch would change anything.
+export const SYNC_PROBE_N_TXS = 10
+// Block timestamps are not strictly increasing, so the probe only counts as
+// reaching past the last sync once it is this many seconds older than it.
+// A block can only be timestamped this far before an earlier one if a miner's
+// clock is about as far off, so this is far more than ever seen in practice.
+export const SYNC_PROBE_TIMESTAMP_MARGIN_SECONDS = 24 * 60 * 60
 // Addresses whose startup sync takes longer than this are logged with timings.
 export const SLOW_ADDRESS_SYNC_LOG_THRESHOLD = 30_000
 // How many of the slowest addresses to list at the end of a startup sync.
