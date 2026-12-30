@@ -3,6 +3,8 @@ import SessionNode from 'supertokens-node/recipe/session'
 import { appInfo } from './appInfo'
 import { TypeInput } from 'supertokens-node/types'
 import * as walletService from 'services/walletService'
+import { isUserSuspended } from 'services/userService'
+import { RESPONSE_MESSAGES } from 'constants/index'
 import EmailVerification from 'supertokens-node/recipe/emailverification'
 import Dashboard from 'supertokens-node/recipe/dashboard'
 import {
@@ -70,11 +72,13 @@ export const backendConfig = (): TypeInput => {
                 // pre sign in logic goes here
 
                 const response = await originalImplementation.signInPOST(input)
-                logSignInResult(input, response)
-
-                if (response.status === 'OK') {
-                  // post sign in logic goes here
+                if (response.status === 'OK' && await isUserSuspended(response.user.id)) {
+                  await response.session.revokeSession()
+                  logSignInResult(input, { status: 'ACCOUNT_SUSPENDED', user: response.user })
+                  // Only told to whoever has the password of the account
+                  return { status: 'GENERAL_ERROR', message: RESPONSE_MESSAGES.ACCOUNT_SUSPENDED_403.message }
                 }
+                logSignInResult(input, response)
                 return response
               },
 
@@ -101,6 +105,24 @@ export const backendConfig = (): TypeInput => {
       }),
       SessionNode.init({
         override: {
+          functions: (originalImplementation) => {
+            return {
+              ...originalImplementation,
+              // Access tokens are verified without asking the auth service, so
+              // revoking the sessions of a suspended account isn't enough: the
+              // ones it already has would work until they expire.
+              getSession: async function (input) {
+                const session = await originalImplementation.getSession(input)
+                if (session !== undefined && await isUserSuspended(session.getUserId())) {
+                  throw new SessionNode.Error({
+                    type: SessionNode.Error.UNAUTHORISED,
+                    message: RESPONSE_MESSAGES.ACCOUNT_SUSPENDED_403.message
+                  })
+                }
+                return session
+              }
+            }
+          },
           apis: (originalImplementation) => {
             return {
               ...originalImplementation,

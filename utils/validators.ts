@@ -687,3 +687,65 @@ export const parseAdminTriggersUpdate = function (params: any): AdminTriggersUpd
   }
   return { action, target, filters: parseAdminTriggerFilters(filters), expectedCount }
 }
+
+const ADMIN_USER_PLANS = ['all', 'pro', 'free', 'expired'] as const
+const ADMIN_USER_STATUSES = ['all', 'triggersBlocked', 'suspended', 'admin'] as const
+export const ADMIN_USER_SORT_FIELDS = ['registered', 'plan', 'buttons'] as const
+const ADMIN_USER_TOGGLES = ['setAdmin', 'setTriggersBlocked', 'setSuspended'] as const
+const ADMIN_USER_SIMPLE_ACTIONS = [
+  'refillTriggerCredits', 'sendPasswordReset', 'sendVerificationEmail', 'revokeSessions', 'delete'
+] as const
+
+export interface AdminUserFilters {
+  plan: typeof ADMIN_USER_PLANS[number]
+  status: typeof ADMIN_USER_STATUSES[number]
+  search: string
+}
+
+export interface AdminUserSort {
+  sortBy: typeof ADMIN_USER_SORT_FIELDS[number]
+  sortDesc: boolean
+}
+
+export type AdminUserUpdateInput =
+  // null ends Pro
+  { action: 'setProUntil', proUntil: Date | null } |
+  { action: typeof ADMIN_USER_TOGGLES[number], value: boolean } |
+  { action: typeof ADMIN_USER_SIMPLE_ACTIONS[number] }
+
+export const parseAdminUserFilters = function (params: any): AdminUserFilters {
+  const search = params?.search ?? ''
+  if (typeof search !== 'string') throw new Error(RESPONSE_MESSAGES.INVALID_INPUT_400.message)
+  return {
+    plan: parseOption(params?.plan, ADMIN_USER_PLANS, 'all'),
+    status: parseOption(params?.status, ADMIN_USER_STATUSES, 'all'),
+    search: search.trim()
+  }
+}
+
+export const parseAdminUserSort = function (params: any): AdminUserSort {
+  return {
+    sortBy: parseOption(params?.sortBy, ADMIN_USER_SORT_FIELDS, 'registered'),
+    sortDesc: parseOption(String(params?.sortDesc ?? true), ['true', 'false']) === 'true'
+  }
+}
+
+export const parseAdminUserUpdate = function (params: any): AdminUserUpdateInput {
+  const action = parseOption(params?.action, ['setProUntil', ...ADMIN_USER_TOGGLES, ...ADMIN_USER_SIMPLE_ACTIONS] as const)
+  if (action === 'setProUntil') {
+    const { proUntil } = params
+    if (proUntil === null) return { action, proUntil }
+    const date = typeof proUntil === 'string' ? new Date(proUntil) : undefined
+    // A date in the past would be the same as ending Pro, but is more likely a mistake
+    if (date === undefined || isNaN(date.getTime()) || date.getTime() <= Date.now() || date.getUTCFullYear() > 9999) {
+      throw new Error(RESPONSE_MESSAGES.INVALID_INPUT_400.message)
+    }
+    return { action, proUntil: date }
+  }
+  const toggle = ADMIN_USER_TOGGLES.find(t => t === action)
+  if (toggle !== undefined) {
+    if (typeof params.value !== 'boolean') throw new Error(RESPONSE_MESSAGES.INVALID_INPUT_400.message)
+    return { action: toggle, value: params.value }
+  }
+  return { action: action as typeof ADMIN_USER_SIMPLE_ACTIONS[number] }
+}

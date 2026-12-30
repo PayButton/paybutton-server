@@ -1,4 +1,4 @@
-import { randomUUID } from 'crypto'
+import { v4 as uuidv4 } from 'uuid'
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error'
 export type LogService = 'next' | 'jobs' | 'ws'
@@ -86,4 +86,4 @@ export const log = {
   }
 }
 
-export const newRequestId = (): string => randomUUID()
+export const newRequestId = (): string => uuidv4()
