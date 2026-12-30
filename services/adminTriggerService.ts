@@ -32,13 +32,13 @@ export interface AdminTrigger {
 }
 
 // Prisma passes these through to LIKE, where they would match other characters
-const escapeLike = (value: string): string => value.replace(/[\\%_]/g, '\\$&')
+export const escapeLike = (value: string): string => value.replace(/[\\%_]/g, '\\$&')
 
 // Accepts a link to the button's page too, as that is where its id is visible
 const parseButtonId = (search: string): string | undefined =>
   search.match(/\/button\/([^/?#]+)/)?.[1] ?? search.match(/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i)?.[0]
 
-async function fetchOwnerIdsByEmail (email: string): Promise<string[]> {
+export async function fetchUserIdsByEmail (email: string): Promise<string[]> {
   // Matches the start of the email or of its domain
   const { users } = await supertokensNode.getUsersNewestFirst({
     tenantId: 'public',
@@ -81,7 +81,7 @@ async function buildWhere (filters: AdminTriggerFilters): Promise<Prisma.Paybutt
     switch (filters.searchField) {
       case 'owner':
         conditions.push({
-          paybutton: { providerUserId: { in: [filters.search, ...await fetchOwnerIdsByEmail(filters.search)] } }
+          paybutton: { providerUserId: { in: [filters.search, ...await fetchUserIdsByEmail(filters.search)] } }
         })
         break
       case 'destination':
@@ -98,7 +98,7 @@ async function buildWhere (filters: AdminTriggerFilters): Promise<Prisma.Paybutt
   return { AND: conditions }
 }
 
-async function fetchOwnerEmails (userIds: string[]): Promise<Map<string, string>> {
+export async function fetchUserEmails (userIds: string[]): Promise<Map<string, string>> {
   const emails = new Map<string, string>()
   await Promise.all([...new Set(userIds)].map(async (id) => {
     try {
@@ -178,7 +178,7 @@ async function fetchPageSortedInMemory (
   const sortKeys = new Map<string, string | number>()
   let emails: Map<string, string> | undefined
   if (sortBy === 'owner') {
-    emails = await fetchOwnerEmails(matching.map(t => t.paybutton.providerUserId))
+    emails = await fetchUserEmails(matching.map(t => t.paybutton.providerUserId))
     // The table shows the id of the owners whose email is unknown
     for (const t of matching) sortKeys.set(t.id, (emails.get(t.paybutton.providerUserId) ?? t.paybutton.providerUserId).toLowerCase())
   } else if (sortBy === 'destination') {
@@ -228,7 +228,7 @@ export async function fetchAdminTriggers (
   ])
   // One query per trigger: a nested `logs: { take: 1 }` can make Prisma load every log
   const [emails, lastRuns] = await Promise.all([
-    sortedEmails ?? fetchOwnerEmails(triggers.map(t => t.paybutton.user.id)),
+    sortedEmails ?? fetchUserEmails(triggers.map(t => t.paybutton.user.id)),
     Promise.all(triggers.map(async t => await fetchLastRun(t.id)))
   ])
 

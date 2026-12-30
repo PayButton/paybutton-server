@@ -204,7 +204,22 @@ model UserProfile {
   triggerCreditsResetAt DateTime?
   // set by an admin to stop every trigger of the user, including new ones
   triggersDisabledAt DateTime?
+  // set by an admin to stop the user from signing in or using the API
+  suspendedAt DateTime?
   }
+
+// Changes made by admins to accounts. Has no relations, as the entries must
+// outlive the accounts of both the admin and the user.
+model AdminActionLog {
+  id           Int      @id @default(autoincrement())
+  createdAt    DateTime @default(now())
+  adminId      String   @db.VarChar(255)
+  targetUserId String   @db.VarChar(255)
+  action       String   @db.VarChar(64)
+  description  String   @db.Text
+
+  @@index([targetUserId, id])
+}
 
 model PaybuttonTrigger {
   id             String                    @id @default(dbgenerated("(uuid())"))

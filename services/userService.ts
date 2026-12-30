@@ -43,25 +43,6 @@ export async function fetchUserWithSupertokens (userId: string): Promise<UserWit
   }
 }
 
-export async function fetchAllUsersWithSupertokens (): Promise<UserWithSupertokens[]> {
-  const ret: UserWithSupertokens[] = []
-  const userProfiles = await fetchAllUsers()
-  await Promise.all(userProfiles.map(async (userProfile) => {
-    const stUser = await supertokensNode.getUser(userProfile.id)
-    ret.push({
-      userProfile,
-      stUser: stUser === undefined
-        ? undefined
-        : {
-            id: stUser.id,
-            timeJoined: stUser.timeJoined,
-            email: stUser?.emails[0]
-          }
-    })
-  }))
-  return ret
-}
-
 export async function updateLastSentVerificationEmailAt (id: string): Promise<void> {
   await prisma.userProfile.update({
     where: { id },
@@ -152,6 +133,11 @@ export async function isUserAdmin (id: string): Promise<boolean> {
   })
 
   return user?.isAdmin === true
+}
+
+export async function isUserSuspended (id: string): Promise<boolean> {
+  const user = await prisma.userProfile.findUnique({ where: { id }, select: { suspendedAt: true } })
+  return (user?.suspendedAt ?? null) !== null
 }
 
 export const exportedForTesting = {

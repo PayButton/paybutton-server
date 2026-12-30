@@ -10,7 +10,7 @@ interface ApiLogOptions {
 const SECURITY_STATUSES = new Set([401, 403, 429])
 
 const isSecurityPath = (path: string): boolean =>
-  path.startsWith('/api/auth') || path.startsWith('/api/admin') || path.startsWith('/api/users')
+  path.startsWith('/api/auth') || path.startsWith('/api/admin')
 
 export const withApiLog = <T extends (req: any, res: any) => any>(
   handler: T,

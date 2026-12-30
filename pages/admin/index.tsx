@@ -5,7 +5,7 @@ import Session from 'supertokens-node/recipe/session'
 import { GetServerSideProps } from 'next'
 import Page from 'components/Page'
 import style from './admin.module.css'
-import { fetchUserWithSupertokens, isUserAdmin, UserWithSupertokens } from 'services/userService'
+import { fetchUserWithSupertokens, isUserAdmin } from 'services/userService'
 import { useRouter } from 'next/router'
 import RegisteredUsers from 'components/Admin/RegisteredUsers'
 import { removeUnserializableFields } from 'utils'
@@ -63,7 +63,6 @@ type TabId = typeof TAB_IDS[number]
 
 export default function Admin ({ user, isAdmin, chronikUrls }: IProps): JSX.Element {
   const router = useRouter()
-  const [users, setUsers] = useState<UserWithSupertokens[] | undefined>()
   const [badges, setBadges] = useState<Partial<Record<TabId, TabBadge>>>({})
 
   useEffect(() => {
@@ -71,12 +70,6 @@ export default function Admin ({ user, isAdmin, chronikUrls }: IProps): JSX.Elem
       void router.push('/dashboard')
     }
   }, [user, isAdmin])
-
-  useEffect(() => {
-    void (async () => {
-      setUsers(await (await fetch('/api/users')).json())
-    })()
-  }, [])
 
   // Stable, as the sections report their badge from effects
   const onBadge = useMemo(() => {
@@ -95,12 +88,7 @@ export default function Admin ({ user, isAdmin, chronikUrls }: IProps): JSX.Elem
       { id: 'sync', title: 'Sync Status', badge: badges.sync, content: <SyncStatus onBadge={onBadge.sync}/> },
       { id: 'triggers', title: 'Payment Triggers', badge: badges.triggers, content: <PaymentTriggers onBadge={onBadge.triggers}/> },
       { id: 'addresses', title: 'Subscribed Addresses', badge: badges.addresses, content: <SubscribedAddresses onBadge={onBadge.addresses}/> },
-      {
-        id: 'users',
-        title: 'Registered Users',
-        badge: users === undefined ? undefined : { text: users.length.toLocaleString() },
-        content: <RegisteredUsers users={users}/>
-      },
+      { id: 'users', title: 'Registered Users', badge: badges.users, content: <RegisteredUsers onBadge={onBadge.users}/> },
       {
         id: 'chronik',
         title: 'Chronik URLs',

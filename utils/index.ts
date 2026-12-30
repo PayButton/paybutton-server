@@ -267,7 +267,8 @@ export const removeUnserializableFields = (user: UserProfile): void => {
   (user.updatedAt as any) = user.updatedAt.toString();
   (user.proUntil as any) = user.proUntil == null ? null : user.proUntil.toString();
   (user.triggerCreditsResetAt as any) = user.triggerCreditsResetAt == null ? null : user.triggerCreditsResetAt.toString();
-  (user.triggersDisabledAt as any) = user.triggersDisabledAt == null ? null : user.triggersDisabledAt.toString()
+  (user.triggersDisabledAt as any) = user.triggersDisabledAt == null ? null : user.triggersDisabledAt.toString();
+  (user.suspendedAt as any) = user.suspendedAt == null ? null : user.suspendedAt.toString()
 }
 
 export async function runAsyncInBatches (taskName: string, tasks: Array<() => Promise<void>>, batchSize: number): Promise<void> {
