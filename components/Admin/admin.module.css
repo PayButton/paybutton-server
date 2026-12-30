@@ -298,3 +298,163 @@
 .tab_dot_error {
   background-color: #d9534f;
 }
+
+.visually_hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.chip_pro,
+.chip_admin,
+.chip_danger,
+.chip_ok {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.chip_pro {
+  background-color: var(--accent-color);
+  color: var(--on-accent-color);
+}
+
+.chip_admin {
+  background-color: var(--primary-text-color);
+  color: var(--secondary-bg-color);
+}
+
+.chip_danger {
+  background-color: #b3261e;
+  color: #fff;
+}
+
+.chip_ok {
+  background-color: #2e9e5b;
+  color: #fff;
+}
+
+.user_header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin: 12px 0 20px;
+}
+
+.user_header h2 {
+  font-size: 30px;
+  overflow-wrap: anywhere;
+}
+
+.user_chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 13px;
+}
+
+.user_cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr));
+  gap: 20px;
+}
+
+.user_card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+  padding: 25px;
+  border-radius: 10px;
+  background-color: var(--secondary-bg-color);
+}
+
+.user_card h4 {
+  margin: 0;
+}
+
+.user_card p {
+  margin: 0;
+}
+
+.user_card dl {
+  display: grid;
+  grid-template-columns: minmax(110px, 150px) minmax(0, 1fr);
+  gap: 10px 12px;
+  margin: 0;
+  font-size: 14px;
+}
+
+.user_card dt {
+  color: var(--secondary-text-color);
+}
+
+.user_card dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.user_actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+  margin-top: auto;
+}
+
+.user_actions label {
+  margin: 0;
+  font-size: 13px;
+}
+
+.user_actions input[type='date'] {
+  display: block;
+  margin: 4px 0 0;
+  font-size: 14px;
+}
+
+.user_actions button,
+.user_actions a {
+  margin: 0;
+  padding: 8px 14px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background-color: var(--secondary-bg-color);
+  color: var(--primary-text-color);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.user_actions button:disabled {
+  opacity: 0.4;
+}
+
+.user_actions .action_primary {
+  background-color: var(--accent-color);
+  color: var(--on-accent-color);
+}
+
+.user_actions .action_danger {
+  border-color: #d9534f;
+  color: #d9534f;
+}
+
+.user_actions .action_delete {
+  border-color: #b3261e;
+  background-color: #b3261e;
+  color: #fff;
+}
+
+.user_section {
+  margin-top: 20px;
+}

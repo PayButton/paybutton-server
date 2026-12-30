@@ -5,6 +5,8 @@ import type { AdminTriggerFilters, AdminTriggerSort, AdminTriggersUpdateInput } 
 import style from './admin.module.css'
 import SortableTh, { SortState } from './SortableTh'
 import type { TabBadge } from './Tabs'
+import { requestJSON } from './requestJSON'
+import { useRouter } from 'next/router'
 
 const PAGE_SIZE = 25
 
@@ -42,14 +44,6 @@ type Action = AdminTriggersUpdateInput['action']
 type Target = AdminTriggersUpdateInput['target']
 
 const plural = (n: number, noun: string): string => `${n.toLocaleString()} ${noun}${n === 1 ? '' : 's'}`
-
-async function requestJSON (url: string, options?: RequestInit): Promise<any> {
-  const res = await fetch(url, options)
-  // A proxy timeout or crash returns an HTML error page, not JSON.
-  const json = await res.json().catch(() => undefined)
-  if (!res.ok || json === undefined) throw new Error(json?.message ?? `HTTP ${res.status}`)
-  return json
-}
 
 function Status ({ trigger }: { trigger: Trigger }): JSX.Element {
   if (trigger.owner.triggersDisabledAt !== null) return <span className={style.sync_error}>Account blocked</span>
@@ -116,6 +110,16 @@ export default function PaymentTriggers ({ onBadge }: IProps): JSX.Element {
     })()
     return () => { cancelled = true }
   }, [filters, sort, page, refreshCount])
+
+  // The page of a user links here to show its triggers, whatever their status
+  const router = useRouter()
+  const { owner } = router.query
+  useEffect(() => {
+    if (typeof owner !== 'string' || owner === '') return
+    setSearchInput(owner)
+    setPage(0)
+    setFilters({ ...INITIAL_FILTERS, status: 'all', search: owner })
+  }, [owner])
 
   const updateFilters = useCallback((changes: Partial<AdminTriggerFilters>): void => {
     setError('')
