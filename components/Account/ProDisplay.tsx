@@ -67,6 +67,11 @@ const ProConfig = (): JSX.Element => {
               <td>{showLimit(config.proSettings.standardAddressesPerButtonLimit)}</td>
               <td>{showLimit(config.proSettings.proAddressesPerButtonLimit)}</td>
             </tr>
+            <tr>
+              <td>Payment Triggers</td>
+              <td>{showLimit(config.proSettings.standardTriggersLimit)}</td>
+              <td>{showLimit(config.proSettings.proTriggersLimit)}</td>
+            </tr>
           </tbody>
         </table>
       </div>

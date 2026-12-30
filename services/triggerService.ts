@@ -10,7 +10,7 @@ import { getTransactionValue } from './transactionService'
 import { AllPrices, QuoteValues, fetchNearestPricesForNetworkAndTimestamp, fetchPricesForNetworkAndTimestamp, flattenTimestamp } from './priceService'
 import { runAsyncInBatches, sortByAmountDesc } from 'utils/index'
 import { BlockedWebhookDestinationError, WebhookTimeoutError, postToWebhook } from 'utils/webhookRequest'
-import { UserTriggerCredits, canUserCreateTriggers, fetchUserProfileFromId, getTriggerCreditsDayStart, refreshUsersTriggerCredits } from './userService'
+import { UserTriggerCredits, canUserCreateTriggers, fetchUserProfileFromId, getTriggerCreditsDayStart, getUserTriggersLimit, refreshUsersTriggerCredits } from './userService'
 import { TriggerPostRetryJobData, enqueueTriggerPostRetry } from 'jobs/triggerPostRetryQueue'
 import { randomBytes } from 'crypto'
 
@@ -189,14 +189,44 @@ export async function createTrigger (paybuttonId: string, values: CreatePaybutto
   const isEmailTrigger = values.isEmailTrigger
 
   await validateTriggerForPaybutton(paybuttonId, values)
-  return await prisma.paybuttonTrigger.create({
-    data: {
-      paybuttonId,
-      emails,
-      postURL,
-      postData,
-      isEmailTrigger
+  return await prisma.$transaction(async (tx) => {
+    // Locks the user, so that simultaneous requests can't exceed the limits
+    await tx.$queryRaw`SELECT id FROM UserProfile WHERE id = ${values.userId} FOR UPDATE`
+    // validateTriggerForPaybutton checked this before the lock, when a
+    // simultaneous request may not have created its trigger yet
+    const sameTypeTrigger = await tx.paybuttonTrigger.findFirst({
+      where: {
+        deletedAt: null,
+        isEmailTrigger,
+        paybutton: {
+          providerUserId: values.userId,
+          addresses: { some: { address: { paybuttons: { some: { paybuttonId } } } } }
+        }
+      },
+      select: { paybuttonId: true }
+    })
+    if (sameTypeTrigger !== null) {
+      throw new Error(sameTypeTrigger.paybuttonId === paybuttonId
+        ? RESPONSE_MESSAGES.LIMIT_TRIGGERS_PER_BUTTON_400.message
+        : RESPONSE_MESSAGES.LIMIT_TRIGGERS_PER_BUTTON_ADDRESSES_400.message)
     }
+    const user = await tx.userProfile.findUniqueOrThrow({ where: { id: values.userId }, select: { proUntil: true } })
+    const limit = getUserTriggersLimit(user)
+    if (Number.isFinite(limit)) {
+      const count = await tx.paybuttonTrigger.count({
+        where: { deletedAt: null, paybutton: { providerUserId: values.userId } }
+      })
+      if (count >= limit) throw new Error(RESPONSE_MESSAGES.LIMIT_TRIGGERS_PER_ACCOUNT_400.message)
+    }
+    return await tx.paybuttonTrigger.create({
+      data: {
+        paybuttonId,
+        emails,
+        postURL,
+        postData,
+        isEmailTrigger
+      }
+    })
   })
 }
 

@@ -209,6 +209,11 @@ export function getUserTriggerCreditsLimit (
   return isPro ? proSettings.proDailyPostLimit : proSettings.standardDailyPostLimit
 }
 
+export function getUserTriggersLimit (user: Pick<UserProfile, 'proUntil'>): number {
+  const { proSettings } = config
+  return isUserPro(user.proUntil) ? proSettings.proTriggersLimit : proSettings.standardTriggersLimit
+}
+
 export function getUserRemainingTriggerCreditsLimit (
   user: UserProfile,
   actionType: TriggerLogActionType

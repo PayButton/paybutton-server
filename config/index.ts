@@ -13,6 +13,8 @@ interface ProSettings {
   proDailyPostLimit: number
   standardAddressesPerButtonLimit: number
   proAddressesPerButtonLimit: number
+  standardTriggersLimit: number
+  proTriggersLimit: number
 }
 
 interface Config {
@@ -43,6 +45,9 @@ const readConfig = (): Config => {
   // normalize "Inf" → Infinity
   const p = config.proSettings as unknown as Record<string, unknown>
   if (p !== undefined && p !== null) {
+    // Config files written before these settings existed don't have them
+    p.standardTriggersLimit ??= 5
+    p.proTriggersLimit ??= Infinity
     for (const key of Object.keys(p)) {
       if (p[key] === 'Inf') {
         p[key] = Infinity

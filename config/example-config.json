@@ -44,6 +44,8 @@
     "standardDailyPostLimit": 5,
     "proDailyPostLimit": 100,
     "standardAddressesPerButtonLimit": 20,
-    "proAddressesPerButtonLimit": "Inf"
+    "proAddressesPerButtonLimit": "Inf",
+    "standardTriggersLimit": 5,
+    "proTriggersLimit": "Inf"
   }
 }

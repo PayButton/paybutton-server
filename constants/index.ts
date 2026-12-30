@@ -90,6 +90,7 @@ export const RESPONSE_MESSAGES = {
   POST_URL_AND_DATA_MUST_BE_SET_TOGETHER_400: { statusCode: 400, message: 'URL and post data must both be set.' },
   NEW_ACCOUNT_TRIGGERS_403: { statusCode: 403, message: 'New accounts can add payment triggers 24 hours after signing up, or right away with Pro.' },
   MISSING_EMAIL_FOR_TRIGGER_400: { statusCode: 400, message: 'Missing email for the trigger.' },
+  LIMIT_TRIGGERS_PER_ACCOUNT_400: { statusCode: 400, message: 'Your account has reached its limit of payment triggers. Delete one or upgrade to Pro to add another.' },
   LIMIT_TRIGGERS_PER_BUTTON_400: { statusCode: 400, message: 'This paybutton already has a trigger of this type.' },
   LIMIT_TRIGGERS_PER_BUTTON_ADDRESSES_400: { statusCode: 400, message: 'This paybutton addresses already have a trigger of this type from another paybutton.' },
   TRIGGER_DISABLED_403: { statusCode: 403, message: 'This trigger was disabled by an administrator.' },
