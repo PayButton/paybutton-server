@@ -2506,7 +2506,7 @@ describe('startup sync of addresses with nothing new', () => {
 
   it('fetches the txs when the newest one got confirmed since it was stored', async () => {
     const { client } = setup(
-      [confirmedTx('confirmed-meanwhile', lastSyncedTs + 600)],
+      [confirmedTx('confirmed-meanwhile', lastSyncedTs)],
       [stored('confirmed-meanwhile', lastSyncedTs, false)]
     )
 
